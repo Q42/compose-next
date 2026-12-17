@@ -7,12 +7,22 @@ updates:
       day: monday
       time: "04:00"
     groups:
-      # One PR per week for everything non-breaking; majors come separately.
-      minor-and-patch:
-        update-types: [minor, patch]
+      # One PR for every npm update, majors included, so concurrent PRs never
+      # fight over the lockfile. The tests decide whether it merges.
+      npm:
+        patterns: ["*"]
+      npm-security:
+        applies-to: security-updates
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
       day: monday
       time: "04:00"
+    groups:
+      actions:
+        patterns: ["*"]
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# curl stub for the GitLab tests. Answers the GitLab API calls the scripts
+# make from files:
+#   GL_STUB_MRS        JSON array of MRs: {iid, sha, title, web_url, source_project_id, labels: [..]}
+#   GL_STUB_PIPELINES  JSON array for merge_requests/*/pipelines (default: none)
+#   GL_STUB_NOTES      JSON array of {body} for merge_requests/*/notes (default: none)
+#   GL_STUB_LOG        every call is appended as "<METHOD> <path> [<data>]"
+# Honours -X, -o, -w, -D, --data; ignores -H, -s, -S.
+set -euo pipefail
+
+method=GET
+out=""
+write_out=""
+dump_headers=""
+data=""
+url=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  case ${args[i]} in
+    -X) method=${args[i + 1]}; ((i++)) ;;
+    -o) out=${args[i + 1]}; ((i++)) ;;
+    -w) write_out=${args[i + 1]}; ((i++)) ;;
+    -D) dump_headers=${args[i + 1]}; ((i++)) ;;
+    --data) data=${args[i + 1]}; ((i++)) ;;
+    -H) ((i++)) ;;
+    -*) ;;
+    *) url=${args[i]} ;;
+  esac
+done
+
+path=${url#*/projects/*/}
+path=${path%%\?*}
+query=${url#*\?}
+if [[ $query == "$url" ]]; then
+  query=""
+fi
+if [[ -n ${GL_STUB_LOG:-} ]]; then
+  echo "$method $path${data:+ $data}" >> "$GL_STUB_LOG"
+fi
+
+param() { # <name> from the query string, URL-decoded
+  printf '%s' "$query" | tr '&' '\n' | sed -n "s/^$1=//p" | sed 's/%2D/-/g; s/+/ /g'
+}
+
+body='{}'
+case "$method $path" in
+  "GET merge_requests")
+    label=$(param labels)
+    body=$(jq -c --arg l "$label" '[.[] | select(.labels | index($l) != null) | del(.labels)]' "${GL_STUB_MRS:-/dev/null}")
+    ;;
+  "GET merge_requests/"*/pipelines)
+    if [[ -n ${GL_STUB_PIPELINES:-} ]]; then body=$(cat "$GL_STUB_PIPELINES"); else body='[]'; fi
+    ;;
+  "GET merge_requests/"*/notes)
+    if [[ -n ${GL_STUB_NOTES:-} ]]; then body=$(cat "$GL_STUB_NOTES"); else body='[]'; fi
+    ;;
+  "GET merge_requests/"*)
+    iid=${path#merge_requests/}
+    body=$(jq -c --argjson n "$iid" '.[] | select(.iid == $n) | {iid, labels}' "${GL_STUB_MRS:-/dev/null}")
+    ;;
+esac
+
+if [[ -n $dump_headers ]]; then
+  printf 'HTTP/1.1 200 OK\r\n\r\n' > "$dump_headers"
+fi
+if [[ -n $out ]]; then
+  printf '%s' "$body" > "$out"
+else
+  printf '%s' "$body"
+fi
+if [[ -n $write_out ]]; then
+  printf '200'
+fi

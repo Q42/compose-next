@@ -6,6 +6,11 @@ once without them overwriting each other.
 
 Label a PR: it is on the branch. Unlabel, close or merge it: it is gone.
 
+A GitHub Action and a GitLab CI/CD component, written separately and kept in
+sync against [`SPEC.md`](SPEC.md).
+
+**GitHub**
+
 ```yaml
 - uses: actions/checkout@v4
   with:
@@ -21,6 +26,21 @@ The action composes and reports. Deploying is yours: a job that checks out
 the composed commit, or a workflow on `push: branches: [staging]`.
 [`examples/compose.yml`](examples/compose.yml) is a complete workflow with
 the inclusion check and a deploy job.
+
+**GitLab**
+
+```yaml
+include:
+  - component: $CI_SERVER_FQDN/q42/compose-next/compose@1.0.0
+    inputs:
+      labels: compute-next,security
+      branch: compute-next
+      version: 1.0.0
+```
+
+Pushing the branch starts its pipeline; your deploy job runs there with
+`rules: - if: $CI_COMMIT_BRANCH == "compute-next"`. See [GitLab](#gitlab)
+for the one-time setup.
 
 ## Why
 
@@ -255,6 +275,43 @@ records it permanently.
 This must be the only thing deploying to that environment. Content-addressed
 image tags pair well: most of a composed tree is byte-identical to something
 already built.
+
+## GitLab
+
+Two jobs come from the component. `compose <branch>` runs on the default
+branch and does the work. `request compose <branch>` runs last in every MR
+pipeline and POSTs to the trigger API, so a push to a labelled MR recomposes
+without waiting for the schedule. The split is the point: the compose token
+can push branches and write to every MR, and an MR pipeline runs the MR's
+own CI config, so that token is a protected variable and never present in
+an MR pipeline.
+
+One-time setup:
+
+1. Labels: the composing labels and `<first label>-conflict`.
+2. `COMPOSE_TOKEN`: a project access token, role Maintainer, scopes `api`
+   and `write_repository`. CI variable, **protected**, masked.
+3. `COMPOSE_TRIGGER_TOKEN`: a pipeline trigger token. CI variable, masked,
+   **not** protected. Optional; without it reconciles come only from the
+   default branch and the schedule.
+4. Protect the composed branch: push allowed for Maintainers (so the token
+   can), merge nobody, allow force push (the lease push counts as one).
+5. A pipeline schedule on the default branch, every 10 minutes. GitLab
+   starts no pipeline for a label change or a closed MR; the schedule is the
+   only thing that notices those. One job per tick when nothing changed.
+
+Every default-branch rule in your own CI config must say
+`$CI_PIPELINE_SOURCE == "push"`, or it runs on every reconcile request and
+schedule tick too. "Run pipeline" still reaches them via a separate
+`$CI_PIPELINE_SOURCE == "web"` rule.
+
+Differences from the GitHub flow, all in `SPEC.md`: the composed branch runs
+its own CI config (nothing is restored from base), there is no per-MR status
+check, and holding reads the head pipeline's status
+(`hold-on-failed-pipeline`).
+
+Locally, `COMPOSE_TOKEN=… CI_API_V4_URL=… CI_PROJECT_ID=… COMPOSE_DRY_RUN=true
+bash gitlab/compose.sh`. Tests: `bash gitlab/test/run.sh`.
 
 ## Locally
 

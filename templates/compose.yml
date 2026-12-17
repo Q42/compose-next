@@ -1,0 +1,171 @@
+# compose-next — GitLab CI/CD component. Recomputes a branch as the default
+# branch plus every open merge request carrying a label, and pushes it when
+# its tree changed. Pushing starts an ordinary branch pipeline, which is where
+# your deploy job runs (rules: `$CI_COMMIT_BRANCH == "<branch>"`).
+#
+#   include:
+#     - component: $CI_SERVER_FQDN/q42/compose-next/compose@<version>
+#       inputs:
+#         labels: compute-next,security
+#         branch: compute-next
+#
+# Two jobs. `compose <branch>` runs on the default branch (push, schedule,
+# trigger, web) and does the work. `request compose <branch>` runs last in
+# every MR pipeline and POSTs to the trigger API so a push to a labelled MR
+# recomposes without waiting for the schedule. The split is the point: the
+# compose token can push branches and write to every MR, and an MR pipeline
+# runs the MR's own CI config, so that token is a PROTECTED variable and is
+# never present in an MR pipeline. See README § GitLab for the one-time setup.
+#
+# GitLab starts no pipeline when a label changes or an MR closes, so a
+# pipeline schedule on the default branch (every 10 minutes) is required; it
+# costs one job per tick when nothing changed.
+
+spec:
+  inputs:
+    labels:
+      default: compose
+      description: Comma-separated. An MR carrying ANY of them is composed.
+    branch:
+      default: compose
+      description: The branch to (re)write. Derived and disposable.
+    base:
+      default: $CI_DEFAULT_BRANCH
+      description: The branch to compose onto.
+    token-variable:
+      default: COMPOSE_TOKEN
+      description: >-
+        Name of a PROTECTED, masked CI variable holding a project access token
+        (role Maintainer, scopes api + write_repository).
+    trigger-token-variable:
+      default: COMPOSE_TRIGGER_TOKEN
+      description: >-
+        Name of a masked (NOT protected) CI variable holding a pipeline trigger
+        token, readable in MR pipelines. Unset: reconciles come only from the
+        default branch and the schedule.
+    stage:
+      default: build
+    request-stage:
+      default: .post
+      description: >-
+        Stage of the request job. `.post` with no `needs` waits for every
+        earlier stage, so a red MR never asks to be composed.
+    image:
+      default: alpine:3.21
+      description: Image with (or able to `apk add`) bash, git, jq, curl.
+    source:
+      default: https://gitlab.com/q42/compose-next.git
+      description: Where to fetch these scripts from.
+    version:
+      default: main
+      description: Git ref of compose-next to fetch. Pin it to the component version.
+    include-forks:
+      default: "false"
+    generated-paths:
+      default: ""
+    merge-drivers:
+      default: ""
+      description: "`<pattern> <driver>` per line. See README."
+    hold-on-failed-pipeline:
+      default: "false"
+      description: Leave out an MR whose head pipeline failed. No label, no comment.
+    empty-queue:
+      default: mirror
+      options: [mirror, delete]
+    conflict-label:
+      default: ""
+      description: Defaults to `<first label>-conflict`.
+    report:
+      default: "true"
+    dry-run:
+      default: "false"
+    git-user-name:
+      default: compose-next
+    git-user-email:
+      default: compose-next@users.noreply.gitlab.com
+---
+"compose $[[ inputs.branch ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  # Not interruptible: it pushes a ref and then reports on MRs; a cancel in
+  # between leaves conflict labels a run behind. One composer at a time: two
+  # concurrent runs would read the same tip and race to write it; the loser's
+  # --force-with-lease fails loudly rather than discarding a composition.
+  interruptible: false
+  resource_group: compose-$[[ inputs.branch ]]
+  variables:
+    GIT_DEPTH: "0"
+    COMPOSE_LABELS: $[[ inputs.labels ]]
+    COMPOSE_BRANCH: $[[ inputs.branch ]]
+    COMPOSE_BASE: $[[ inputs.base ]]
+    COMPOSE_TOKEN_VARIABLE: $[[ inputs.token-variable ]]
+    COMPOSE_INCLUDE_FORKS: $[[ inputs.include-forks ]]
+    COMPOSE_GENERATED_PATHS: $[[ inputs.generated-paths ]]
+    COMPOSE_MERGE_DRIVERS: $[[ inputs.merge-drivers ]]
+    COMPOSE_HOLD_ON_FAILED_PIPELINE: $[[ inputs.hold-on-failed-pipeline ]]
+    COMPOSE_EMPTY_QUEUE: $[[ inputs.empty-queue ]]
+    COMPOSE_CONFLICT_LABEL: $[[ inputs.conflict-label ]]
+    COMPOSE_REPORT: $[[ inputs.report ]]
+    COMPOSE_DRY_RUN: $[[ inputs.dry-run ]]
+    GIT_AUTHOR_NAME: $[[ inputs.git-user-name ]]
+    GIT_AUTHOR_EMAIL: $[[ inputs.git-user-email ]]
+    GIT_COMMITTER_NAME: $[[ inputs.git-user-name ]]
+    GIT_COMMITTER_EMAIL: $[[ inputs.git-user-email ]]
+  before_script:
+    - command -v apk >/dev/null && apk add --no-cache bash git jq curl >/dev/null || true
+    - rm -rf /tmp/compose-next && git clone -q --depth 1 --branch "$[[ inputs.version ]]" "$[[ inputs.source ]]" /tmp/compose-next
+  script:
+    - |
+      export COMPOSE_TOKEN="${!COMPOSE_TOKEN_VARIABLE:-}"
+      if [ -z "$COMPOSE_TOKEN" ]; then
+        echo "$COMPOSE_TOKEN_VARIABLE is not set. It must be a PROTECTED variable, so this job only has it on a protected ref."
+        exit 1
+      fi
+      export COMPOSE_PUSH_URL="https://oauth2:${COMPOSE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      bash /tmp/compose-next/gitlab/run.sh
+  artifacts:
+    when: always
+    paths: [compose-result.json]
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    # Its own push would reconcile straight back to the same tree.
+    - if: $CI_COMMIT_BRANCH == "$[[ inputs.branch ]]"
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# Asks for a reconcile from inside an MR pipeline. Only POSTs to the trigger
+# API; the composing happens in the pipeline that creates, on the default
+# branch, as the default branch defines it. Runs on every MR pipeline, not
+# just labelled ones: removing the label has to reconcile too.
+"request compose $[[ inputs.branch ]]":
+  stage: $[[ inputs.request-stage ]]
+  image: $[[ inputs.image ]]
+  interruptible: true
+  # A missed reconcile is not a red MR: the schedule still picks it up.
+  allow_failure: true
+  variables:
+    GIT_STRATEGY: none
+    COMPOSE_TRIGGER_TOKEN_VARIABLE: $[[ inputs.trigger-token-variable ]]
+    COMPOSE_BRANCH: $[[ inputs.branch ]]
+  before_script:
+    - command -v apk >/dev/null && apk add --no-cache curl >/dev/null || true
+  script:
+    - |
+      eval "token=\${$COMPOSE_TRIGGER_TOKEN_VARIABLE:-}"
+      if [ -z "$token" ]; then
+        echo "$COMPOSE_TRIGGER_TOKEN_VARIABLE is not set — skipping. $COMPOSE_BRANCH still picks this MR up on the next scheduled reconcile."
+        exit 0
+      fi
+      curl --fail --silent --show-error --request POST \
+        --form "token=${token}" \
+        --form "ref=${CI_DEFAULT_BRANCH}" \
+        --form "variables[COMPOSE_RECONCILE_REASON]=!${CI_MERGE_REQUEST_IID}" \
+        --output /dev/null \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/trigger/pipeline"
+      echo "Requested a $COMPOSE_BRANCH reconcile on ${CI_DEFAULT_BRANCH}."
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"

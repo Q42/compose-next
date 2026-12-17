@@ -38,4 +38,10 @@ jobs:
             echo "::error::test did not conclude in time; not merging"
             exit 1
           fi
+          # Another Dependabot PR may have merged meanwhile; Dependabot rebases
+          # this one and the next synchronize retries.
+          if [ "$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json mergeable --jq .mergeable)" = "CONFLICTING" ]; then
+            echo "::notice::PR #$PR has conflicts; waiting for Dependabot to rebase it"
+            exit 0
+          fi
           gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch

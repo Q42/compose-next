@@ -1,0 +1,241 @@
+name: Compose next
+description: >-
+  Recompute a branch as your base branch plus every open pull request carrying
+  a label, so one shared environment can run several PRs at once without them
+  overwriting each other.
+author: Q42
+branding:
+  icon: git-merge
+  color: purple
+
+inputs:
+  labels:
+    description: >-
+      Comma-separated labels. A PR carrying ANY of them is composed. The first
+      one names the conflict label (`<label>-conflict`) unless conflict-label
+      is set.
+    default: compose
+  branch:
+    description: The branch to (re)write. Derived and disposable — never push to it by hand.
+    default: compose
+  base:
+    description: The branch to compose onto.
+    default: main
+  token:
+    description: >-
+      Token used to list PRs, push the branch and label/comment. The default
+      GITHUB_TOKEN works (label changes it makes start no workflows, which is
+      what keeps conflict labelling from re-triggering this). Pass the same
+      token to actions/checkout so the push authenticates.
+    default: ${{ github.token }}
+  include-forks:
+    description: >-
+      Compose PRs from forks too. Off by default: whatever builds the composed
+      branch runs that code with your credentials.
+    default: "false"
+  generated-paths:
+    description: >-
+      Comma- or newline-separated paths (files or directories) whose conflicts
+      are resolved to the base branch's copy instead of skipping the PR. Only
+      for files that are fully derived from sources in the same tree AND
+      rebuilt by whatever builds the composed branch (e.g. generated clients,
+      bundled docs). Not lockfiles, unless your build regenerates them.
+    default: ""
+  hold-on-failed-checks:
+    description: >-
+      Leave out a PR whose head has a conclusively failed check run or commit
+      status. Pending, cancelled, neutral and skipped do not count. Held PRs
+      get no label or comment.
+    default: "false"
+  ignored-checks:
+    description: >-
+      Comma-separated check names hold-on-failed-checks ignores. Put the name
+      of your own "included on <branch>" check here, or a PR that was once
+      skipped would be held forever.
+    default: ""
+  empty-queue:
+    description: >-
+      What to do when nothing is labelled: `mirror` keeps the branch as a copy
+      of base (an environment that tracks base), `delete` removes it (use when
+      the environment is torn down with it).
+    default: mirror
+  conflict-label:
+    description: Label applied to PRs that do not merge. Defaults to `<first label>-conflict`.
+    default: ""
+  report:
+    description: Label and comment on skipped PRs after pushing.
+    default: "true"
+  dry-run:
+    description: Compose and report what would happen; push, label and comment on nothing.
+    default: "false"
+  git-user-name:
+    description: Committer of the composed commit.
+    default: github-actions[bot]
+  git-user-email:
+    description: Committer email of the composed commit.
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+
+outputs:
+  changed:
+    description: "`true` when the composed tree differs from what the branch held (pushed, deleted, or would have been in a dry run)."
+    value: ${{ steps.compose.outputs.changed }}
+  pushed:
+    description: "`true` when the branch was pushed this run."
+    value: ${{ steps.compose.outputs.pushed }}
+  deleted:
+    description: "`true` when the branch was deleted (empty-queue: delete)."
+    value: ${{ steps.compose.outputs.deleted }}
+  sha:
+    description: The composed commit the branch points at (empty when deleted or never created).
+    value: ${{ steps.compose.outputs.sha }}
+  tree:
+    description: The composed tree SHA — identical runs produce identical trees.
+    value: ${{ steps.compose.outputs.tree }}
+  included:
+    description: Comma-separated PR numbers that are on the branch.
+    value: ${{ steps.compose.outputs.included }}
+  skipped:
+    description: Comma-separated PR numbers that did not merge cleanly.
+    value: ${{ steps.compose.outputs.skipped }}
+  held:
+    description: Comma-separated PR numbers held back for failing checks.
+    value: ${{ steps.compose.outputs.held }}
+  mirrored:
+    description: "`true` when composing failed and the branch was set to a mirror of base instead."
+    value: ${{ steps.compose.outputs.mirrored }}
+  result:
+    description: The full result as one line of JSON (see README).
+    value: ${{ steps.compose.outputs.result }}
+  this-pr-status:
+    description: >-
+      For pull_request_target / pull_request events: `included`, `skipped`,
+      `held`, `missing` (the listing did not return it yet) or `compose-failed`.
+      Empty for other events. Drive an "Included on <branch>" check with it.
+    value: ${{ steps.inclusion.outputs.status }}
+
+runs:
+  using: composite
+  steps:
+    - id: compose
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMPOSE_LABELS: ${{ inputs.labels }}
+        COMPOSE_BRANCH: ${{ inputs.branch }}
+        COMPOSE_BASE: ${{ inputs.base }}
+        COMPOSE_INCLUDE_FORKS: ${{ inputs.include-forks }}
+        COMPOSE_GENERATED_PATHS: ${{ inputs.generated-paths }}
+        COMPOSE_HOLD_ON_FAILED_CHECKS: ${{ inputs.hold-on-failed-checks }}
+        COMPOSE_IGNORED_CHECKS: ${{ inputs.ignored-checks }}
+        COMPOSE_EMPTY_QUEUE: ${{ inputs.empty-queue }}
+        COMPOSE_DRY_RUN: ${{ inputs.dry-run }}
+        COMPOSE_RESULT_FILE: ${{ runner.temp }}/compose-result.json
+        GIT_AUTHOR_NAME: ${{ inputs.git-user-name }}
+        GIT_AUTHOR_EMAIL: ${{ inputs.git-user-email }}
+        GIT_COMMITTER_NAME: ${{ inputs.git-user-name }}
+        GIT_COMMITTER_EMAIL: ${{ inputs.git-user-email }}
+      run: |
+        # Composing never fails over a PR; this fallback covers a compose that
+        # broke for a reason unrelated to mergeability. The branch still has
+        # to be worth deploying, so mirror base and carry on.
+        if bash "$GITHUB_ACTION_PATH/github/compose.sh"; then
+          :
+        elif [[ "$COMPOSE_DRY_RUN" == "true" ]]; then
+          exit 1
+        else
+          echo "::warning title=Compose failed::Could not compose $COMPOSE_BRANCH; mirroring $COMPOSE_BASE so it still deploys. See the log above."
+          bash "$GITHUB_ACTION_PATH/github/mirror.sh"
+        fi
+        r="$COMPOSE_RESULT_FILE"
+        {
+          echo "changed=$(jq -r '.changed' "$r")"
+          echo "pushed=$(jq -r '.pushed' "$r")"
+          echo "deleted=$(jq -r '.deleted' "$r")"
+          echo "mirrored=$(jq -r '.mirrored' "$r")"
+          echo "sha=$(jq -r '.commit' "$r")"
+          echo "tree=$(jq -r '.tree' "$r")"
+          echo "included=$(jq -r '[.included[].number] | join(",")' "$r")"
+          echo "skipped=$(jq -r '[.skipped[].number] | join(",")' "$r")"
+          echo "held=$(jq -r '[.held[].number] | join(",")' "$r")"
+          echo "result=$(jq -c . "$r")"
+        } >> "$GITHUB_OUTPUT"
+
+    # Reporting is how a skipped PR becomes visible, but it is reporting: a
+    # failing label/comment call must not fail the run that just pushed.
+    - id: report
+      if: inputs.report == 'true' && inputs.dry-run != 'true' && steps.compose.outputs.mirrored != 'true'
+      shell: bash
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        COMPOSE_LABELS: ${{ inputs.labels }}
+        COMPOSE_CONFLICT_LABEL: ${{ inputs.conflict-label }}
+        COMPOSE_RESULT_FILE: ${{ runner.temp }}/compose-result.json
+      run: bash "$GITHUB_ACTION_PATH/github/report.sh"
+
+    # One line per PR, so "why isn't my PR on the branch?" is answerable from
+    # the run itself and not only from the PR's own labels.
+    - id: summary
+      if: always()
+      shell: bash
+      env:
+        RESULT: ${{ steps.compose.outputs.result }}
+        BRANCH: ${{ inputs.branch }}
+        BASE: ${{ inputs.base }}
+      run: |
+        if [[ -z "${RESULT:-}" ]]; then
+          echo "## Compose \`$BRANCH\`: failed before producing a result" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        {
+          echo "## Composed \`$BRANCH\` from \`$BASE\`@$(jq -r '.base_sha[0:7]' <<< "$RESULT")"
+          echo
+          jq -r '
+            (.included[] | "- Included **#\(.number)** (`\(.sha[0:7])`) \(.title)"),
+            (.skipped[]  | "- Skipped **#\(.number)** (`\(.sha[0:7])`) \(.title) — "
+              + (if (.conflicts | length) == 0 then "does not merge cleanly"
+                 else "conflicts on " + (.conflicts | map("`\(.path)` (with \(.with | join(", ")))") | join(", ")) end)),
+            (.held[]     | "- Held back **#\(.number)** (`\(.sha[0:7])`) \(.title) — failing checks: \(.checks | join(", "))")
+          ' <<< "$RESULT"
+          if [[ "$(jq -r '.mirrored' <<< "$RESULT")" == "true" ]]; then
+            echo "- **Composing failed** — \`$BRANCH\` mirrors \`$BASE\`. See the log."
+          elif [[ "$(jq -r '.included | length' <<< "$RESULT")" == "0" ]]; then
+            if [[ "$(jq -r '.deleted' <<< "$RESULT")" == "true" ]]; then
+              echo "- Nothing labelled — \`$BRANCH\` deleted."
+            else
+              echo "- Nothing merged — \`$BRANCH\` mirrors \`$BASE\`."
+            fi
+          fi
+          echo
+          case "$(jq -r '"\(.changed) \(.pushed)"' <<< "$RESULT")" in
+            "true true")  echo "Pushed \`$(jq -r '.commit[0:7]' <<< "$RESULT")\`." ;;
+            "true false") echo "Tree changed — not pushed (dry run or deleted)." ;;
+            *)            echo "Tree unchanged — nothing pushed." ;;
+          esac
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    # Drives an "Included on <branch>" check: pull_request_target attaches
+    # this workflow's jobs to the PR that triggered it, and a green compose
+    # next to a quiet skip must not pass for "this PR is on the branch".
+    - id: inclusion
+      if: always() && github.event.pull_request.number != ''
+      shell: bash
+      env:
+        RESULT: ${{ steps.compose.outputs.result }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        if [[ -z "${RESULT:-}" ]]; then
+          status=compose-failed
+        elif [[ "$(jq -r '.mirrored' <<< "$RESULT")" == "true" ]]; then
+          status=compose-failed
+        elif jq -e --argjson n "$PR" '.included | any(.number == $n)' <<< "$RESULT" >/dev/null; then
+          status=included
+        elif jq -e --argjson n "$PR" '.skipped | any(.number == $n)' <<< "$RESULT" >/dev/null; then
+          status=skipped
+        elif jq -e --argjson n "$PR" '.held | any(.number == $n)' <<< "$RESULT" >/dev/null; then
+          status=held
+        else
+          # The labelled-PR listing is a search that can lag behind a fresh label.
+          status=missing
+        fi
+        echo "status=$status" >> "$GITHUB_OUTPUT"

@@ -1,0 +1,100 @@
+name: Compose staging
+
+# Recomputes the `staging` branch as main plus every open PR labelled
+# `staging`, then deploys it. This is the ONLY thing that deploys to staging:
+# no per-PR deploy and no bare-main deploy, because both would race with this
+# and whichever finished last would win.
+
+on:
+  # pull_request_target, not pull_request: the workflow definition always
+  # comes from main, so a labelled PR can never change what these jobs do.
+  # The compose job never checks out or runs PR code — only git merges.
+  pull_request_target:
+    types: [labeled, unlabeled, synchronize, closed]
+  push:
+    branches: [main]
+  schedule:
+    # Backstop for a missed webhook. Every event above already recomposes.
+    - cron: '0 6 * * *'
+  workflow_dispatch: {}
+
+# One composer at a time, and never cancel: a cancelled run between the push
+# and the labelling leaves conflict labels a run behind.
+concurrency:
+  group: compose-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    name: Recompute staging
+    # Only events that can change the composed tree. Everything else skips,
+    # so the PR check rollup shows Skipped instead of a misleading green.
+    if: >-
+      github.event_name != 'pull_request_target' ||
+      github.event.label.name == 'staging' ||
+      contains(github.event.pull_request.labels.*.name, 'staging')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write # creates the conflict label on first use
+    outputs:
+      changed: ${{ steps.compose.outputs.changed }}
+      sha: ${{ steps.compose.outputs.sha }}
+      this-pr-status: ${{ steps.compose.outputs.this-pr-status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - id: compose
+        uses: Q42/compose-next@v1
+        with:
+          labels: staging
+          branch: staging
+          base: main
+          ignored-checks: Included on staging
+
+  # Fails when this PR is labelled but not on the branch, so the check on the
+  # PR says what it means.
+  included:
+    name: Included on staging
+    needs: compose
+    if: >-
+      always() && github.event_name == 'pull_request_target' &&
+      (github.event.action == 'labeled' || github.event.action == 'synchronize') &&
+      (github.event.label.name == 'staging' || contains(github.event.pull_request.labels.*.name, 'staging'))
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          STATUS: ${{ needs.compose.outputs.this-pr-status }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          case "$STATUS" in
+            included) echo "PR #$PR is on staging." ;;
+            skipped)  echo "::error title=Not on staging::PR #$PR does not merge (see its staging-conflict comment)."; exit 1 ;;
+            held)     echo "::error title=Not on staging::PR #$PR has failing checks."; exit 1 ;;
+            missing)  echo "::error title=Not on staging::PR #$PR was not in the listing yet; re-run or push again."; exit 1 ;;
+            *)        echo "::error title=Not on staging::Composing failed ($STATUS)."; exit 1 ;;
+          esac
+
+  deploy:
+    name: Deploy staging
+    needs: compose
+    # Only when the tree changed: identical compositions deploy nothing. A
+    # manual run always deploys, which is how to recover from a failed deploy
+    # of a tree that has not changed since.
+    if: needs.compose.outputs.changed == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # Runs code from every labelled PR: least privilege, and a gate.
+    permissions:
+      contents: read
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.compose.outputs.sha }}
+      - run: echo "build and deploy $(git rev-parse --short HEAD) here"

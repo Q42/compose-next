@@ -1,0 +1,19 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -x compose.sh mirror.sh report.sh lib.sh test/run.sh test/bin/gh
+      - name: Unit tests (real git, stubbed gh)
+        run: bash test/run.sh

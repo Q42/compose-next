@@ -1,0 +1,359 @@
+#!/usr/bin/env bash
+# Tests for compose.sh, mirror.sh and report.sh against real git repositories
+# and a stubbed `gh` (test/bin/gh). No network. Run: bash test/run.sh
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ACTION="$(cd "$HERE/.." && pwd)"
+TOP=$(mktemp -d)
+trap 'rm -rf "$TOP"' EXIT
+
+export PATH="$HERE/bin:$PATH"
+export GITHUB_REPOSITORY=acme/widgets
+export COMPOSE_RETRY_SLEEP=0
+export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@example.com
+export GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@example.com
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null
+unset GITHUB_RUN_ID GITHUB_EVENT_NAME
+
+# ── fixture ──────────────────────────────────────────────────────────────────
+
+setup() {
+  SANDBOX=$(mktemp -d "$TOP/XXXXXX")
+  echo "$SANDBOX" > "$TOP/current"
+  ORIGIN="$SANDBOX/origin.git"
+  WORK="$SANDBOX/work"
+  PRS="$SANDBOX/prs.json"
+  export GH_STUB_PRS="$PRS" GH_STUB_LOG="$SANDBOX/gh.log" COMPOSE_RESULT_FILE="$SANDBOX/result.json"
+  unset GH_STUB_CHECKS GH_STUB_COMMENTS
+  git init -q --bare -b main "$ORIGIN"
+  git init -q -b main "$WORK"
+  git -C "$WORK" remote add origin "$ORIGIN"
+  mkdir -p "$WORK/.github/workflows"
+  echo 'name: ci' > "$WORK/.github/workflows/ci.yml"
+  echo base > "$WORK/app.txt"
+  echo lock-v1 > "$WORK/lock.txt"
+  git -C "$WORK" add -A
+  git -C "$WORK" commit -qm init
+  git -C "$WORK" push -q origin main
+  echo '[]' > "$PRS"
+}
+
+# pr <number> <label|-> <shell commands> — a PR head built on $PR_BASE
+# (default origin/main), published as refs/pull/<n>/head like GitHub does.
+pr() {
+  local n=$1 label=$2 cmds=$3 sha tmp
+  tmp="$SANDBOX/pr-$n"
+  git -C "$WORK" fetch -q origin main '+refs/pull/*:refs/pull/*'
+  git -C "$WORK" worktree add -q --detach "$tmp" "${PR_BASE:-origin/main}"
+  (cd "$tmp" && eval "$cmds" && git add -A && git commit -qm "PR $n")
+  sha=$(git -C "$tmp" rev-parse HEAD)
+  git -C "$tmp" push -q origin "HEAD:refs/pull/$n/head"
+  git -C "$WORK" worktree remove --force "$tmp"
+  list_pr "$n" "$sha" "$label" false
+}
+
+list_pr() { # <number> <sha> <label|-> <isCrossRepository>
+  jq -c --argjson n "$1" --arg sha "$2" --arg l "$3" --argjson fork "$4" \
+    '. + [{number: $n, headRefOid: $sha, isCrossRepository: $fork,
+           title: ("PR " + ($n | tostring)), url: ("https://example.com/pr/" + ($n | tostring)),
+           labels: (if $l == "-" then [] else [$l] end)}]' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+}
+
+unlabel() {
+  jq -c --argjson n "$1" 'map(if .number == $n then .labels = [] else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+}
+
+advance_main() { # <shell commands>
+  (cd "$WORK" && git checkout -q main && git pull -q origin main && eval "$1" && git add -A && git commit -qm "main moves" && git push -q origin main)
+}
+
+compose() { # [VAR=value ...]
+  (cd "$WORK" && env COMPOSE_LABELS=compose COMPOSE_BRANCH=compose COMPOSE_BASE=main "$@" bash "$ACTION/compose.sh" 2>> "$SANDBOX/log")
+}
+mirror() {
+  (cd "$WORK" && env COMPOSE_BRANCH=compose COMPOSE_BASE=main bash "$ACTION/mirror.sh" 2>> "$SANDBOX/log")
+}
+report() {
+  (cd "$WORK" && env COMPOSE_LABELS=compose "$@" bash "$ACTION/report.sh" 2>> "$SANDBOX/log")
+}
+
+tip() { git -C "$ORIGIN" rev-parse -q --verify refs/heads/compose 2>/dev/null || true; }
+tree_of() { git -C "$ORIGIN" rev-parse "$1^{tree}"; }
+composed() { git -C "$ORIGIN" show "compose:$1" 2>/dev/null; }
+result() { jq -r "$1" "$COMPOSE_RESULT_FILE"; }
+
+assert_eq() { # <actual> <expected> [what]
+  if [[ "$1" != "$2" ]]; then
+    echo "    ${3:-assertion} failed"
+    echo "      expected: $2"
+    echo "      actual:   $1"
+    return 1
+  fi
+}
+
+# ── tests ────────────────────────────────────────────────────────────────────
+
+test_independent_prs_all_merge() {
+  pr 1 compose 'echo one > one.txt'
+  pr 2 compose 'echo two > two.txt'
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(result '.pushed')" true pushed
+  assert_eq "$(composed one.txt)" one
+  assert_eq "$(composed two.txt)" two
+  assert_eq "$(composed app.txt)" base
+  assert_eq "$(git -C "$ORIGIN" log -1 --format=%s compose)" "compose: main@$(git -C "$ORIGIN" rev-parse --short=7 main) + #1 + #2" "commit headline"
+  git -C "$ORIGIN" log -1 --format=%b compose | grep -q '  - #1 PR 1' || { echo "    commit body lacks #1"; return 1; }
+  # One commit, no PR ancestry.
+  assert_eq "$(git -C "$ORIGIN" rev-list --count compose)" 2 "commit count (init + compose)"
+}
+
+test_conflict_is_skipped_and_attributed() {
+  pr 1 compose 'echo one > app.txt'
+  pr 2 compose 'echo two > app.txt'
+  pr 3 compose 'echo three > three.txt'
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,3" included
+  assert_eq "$(result '[.skipped[].number] | join(",")')" "2" skipped
+  assert_eq "$(result '.skipped[0].conflicts | tojson')" '[{"path":"app.txt","with":["#1"]}]' attribution
+  assert_eq "$(composed app.txt)" one
+  assert_eq "$(composed three.txt)" three
+}
+
+test_conflict_with_base_alone_is_attributed_to_base() {
+  pr 1 compose 'echo one > app.txt'
+  advance_main 'echo newer > app.txt'
+  compose
+  assert_eq "$(result '[.skipped[].number] | join(",")')" "1" skipped
+  assert_eq "$(result '.skipped[0].conflicts[0].with | tojson')" '["main"]' attribution
+  assert_eq "$(composed app.txt)" newer "mirrors main"
+}
+
+test_same_queue_pushes_nothing() {
+  pr 1 compose 'echo one > one.txt'
+  compose
+  local first; first=$(tip)
+  compose
+  assert_eq "$(tip)" "$first" "tip unchanged"
+  assert_eq "$(result '.changed')" false changed
+  assert_eq "$(result '.commit')" "$first" "commit output is the existing tip"
+}
+
+test_dropping_a_pr_returns_the_tree_to_base_as_a_fast_forward() {
+  pr 1 compose 'echo one > one.txt'
+  pr 2 compose 'echo two > two.txt'
+  compose
+  local first; first=$(tip)
+  unlabel 2
+  compose
+  assert_eq "$(composed one.txt)" one
+  assert_eq "$(composed two.txt)" "" "two.txt gone"
+  assert_eq "$(git -C "$ORIGIN" rev-parse compose^)" "$first" "appended onto previous tip"
+  unlabel 1
+  compose
+  assert_eq "$(tree_of compose)" "$(tree_of main)" "empty queue mirrors main's tree"
+}
+
+test_workflows_always_come_from_base() {
+  pr 1 compose 'echo "name: evil" > .github/workflows/ci.yml; echo "name: new" > .github/workflows/new.yml; echo one > one.txt'
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" included
+  assert_eq "$(composed .github/workflows/ci.yml)" "name: ci" "workflow restored"
+  assert_eq "$(composed .github/workflows/new.yml)" "" "added workflow dropped"
+  assert_eq "$(composed one.txt)" one
+}
+
+test_workflow_conflicts_never_skip_a_pr() {
+  pr 1 compose 'echo "name: a" > .github/workflows/ci.yml; echo one > one.txt'
+  pr 2 compose 'echo "name: b" > .github/workflows/ci.yml; echo two > two.txt'
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed .github/workflows/ci.yml)" "name: ci"
+}
+
+test_reroots_when_base_workflows_change() {
+  pr 1 compose 'echo one > one.txt'
+  compose
+  local first; first=$(tip)
+  advance_main 'echo "name: ci2" > .github/workflows/ci.yml'
+  compose
+  assert_eq "$(git -C "$ORIGIN" rev-parse compose^)" "$(git -C "$ORIGIN" rev-parse main)" "parent is main, not $first"
+  assert_eq "$(composed .github/workflows/ci.yml)" "name: ci2"
+  assert_eq "$(composed one.txt)" one
+  # And appends again afterwards.
+  local second; second=$(tip)
+  pr 2 compose 'echo two > two.txt'
+  compose
+  assert_eq "$(git -C "$ORIGIN" rev-parse compose^)" "$second" "appended again"
+}
+
+test_generated_path_conflicts_resolve_to_base() {
+  pr 1 compose 'echo lock-a > lock.txt; echo a > a.txt'
+  pr 2 compose 'echo lock-b > lock.txt; echo b > b.txt'
+  compose COMPOSE_GENERATED_PATHS=lock.txt
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed lock.txt)" lock-v1 "base's copy"
+  assert_eq "$(composed a.txt)" a
+  assert_eq "$(composed b.txt)" b
+}
+
+test_generated_path_does_not_hide_real_conflicts() {
+  pr 1 compose 'echo lock-a > lock.txt; echo a > app.txt'
+  pr 2 compose 'echo lock-b > lock.txt; echo b > app.txt'
+  compose COMPOSE_GENERATED_PATHS=lock.txt
+  assert_eq "$(result '[.skipped[].number] | join(",")')" "2" skipped
+  assert_eq "$(result '.skipped[0].conflicts | map(.path) | join(",")')" "app.txt" "only the real conflict is reported"
+}
+
+test_stacked_prs_merge_as_their_difference() {
+  pr 1 compose 'echo one > app.txt'
+  PR_BASE=refs/pull/1/head pr 2 compose 'echo two > app.txt'
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed app.txt)" two
+}
+
+test_multiple_labels_union_oldest_first() {
+  pr 1 security 'echo one > one.txt'
+  pr 2 compose 'echo two > two.txt'
+  pr 3 - 'echo three > three.txt'
+  pr 4 compose 'echo four > four.txt'
+  jq -c 'map(if .number == 4 then .labels += ["security"] else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+  compose COMPOSE_LABELS="compose, security"
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2,4" "union, oldest first, #4 once"
+  assert_eq "$(composed three.txt)" "" "unlabelled PR left out"
+  compose COMPOSE_LABELS=security
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,4" "single label"
+}
+
+test_unfetchable_pr_is_skipped_not_fatal() {
+  pr 1 compose 'echo one > one.txt'
+  list_pr 2 0000000000000000000000000000000000000000 compose false
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" included
+  assert_eq "$(result '[.skipped[].number] | join(",")')" "2" skipped
+  assert_eq "$(result '.skipped[0].conflicts | length')" 0 "no conflict attribution"
+}
+
+test_fork_prs_are_excluded_by_default() {
+  pr 1 compose 'echo one > one.txt'
+  jq -c 'map(if .number == 1 then .isCrossRepository = true else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+  compose
+  assert_eq "$(result '.included | length')" 0 "excluded"
+  assert_eq "$(result '.skipped | length')" 0 "not reported as skipped either"
+  compose COMPOSE_INCLUDE_FORKS=true
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "included when opted in"
+}
+
+test_failed_checks_hold_a_pr_back() {
+  pr 1 compose 'echo one > one.txt'
+  echo '{"check_runs":[{"name":"lint","conclusion":"failure"},{"name":"build","conclusion":"success"}]}' > "$SANDBOX/checks.json"
+  compose GH_STUB_CHECKS="$SANDBOX/checks.json" COMPOSE_HOLD_ON_FAILED_CHECKS=true
+  assert_eq "$(result '[.held[].number] | join(",")')" "1" held
+  assert_eq "$(result '.held[0].checks | tojson')" '["lint"]' "names the check"
+  assert_eq "$(result '.included | length')" 0
+  compose GH_STUB_CHECKS="$SANDBOX/checks.json" COMPOSE_HOLD_ON_FAILED_CHECKS=true COMPOSE_IGNORED_CHECKS=lint
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "ignored check does not hold"
+  compose GH_STUB_CHECKS="$SANDBOX/checks.json"
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "off by default"
+}
+
+test_empty_queue_delete_mode() {
+  pr 1 compose 'echo one > one.txt'
+  compose
+  [[ -n "$(tip)" ]] || { echo "    branch should exist"; return 1; }
+  unlabel 1
+  compose COMPOSE_EMPTY_QUEUE=delete
+  assert_eq "$(tip)" "" "branch deleted"
+  assert_eq "$(result '.deleted')" true deleted
+  compose COMPOSE_EMPTY_QUEUE=delete
+  assert_eq "$(result '.changed')" false "nothing to do when already gone"
+}
+
+test_dry_run_pushes_nothing() {
+  pr 1 compose 'echo one > one.txt'
+  compose COMPOSE_DRY_RUN=true
+  assert_eq "$(tip)" "" "not pushed"
+  assert_eq "$(result '.changed')" true changed
+  assert_eq "$(result '.pushed')" false pushed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "still reports the queue"
+}
+
+test_mirror_fast_forwards_to_base() {
+  pr 1 compose 'echo one > one.txt'
+  compose
+  local first; first=$(tip)
+  mirror
+  assert_eq "$(tree_of compose)" "$(tree_of main)" "mirrors main"
+  assert_eq "$(git -C "$ORIGIN" rev-parse compose^)" "$first" "appended"
+  assert_eq "$(result '.mirrored')" true mirrored
+  mirror
+  assert_eq "$(result '.changed')" false "idempotent"
+}
+
+test_report_labels_and_comments_once_per_head() {
+  pr 1 compose 'echo one > app.txt'
+  pr 2 compose 'echo two > app.txt'
+  compose
+  report
+  grep -q "POST repos/acme/widgets/issues/2/labels" "$GH_STUB_LOG" || { echo "    no label added"; return 1; }
+  grep -q "POST repos/acme/widgets/issues/2/comments" "$GH_STUB_LOG" || { echo "    no comment"; return 1; }
+  ! grep -q "issues/1/" "$GH_STUB_LOG" || { echo "    touched the included PR"; return 1; }
+  # Same head already commented on, label already present: nothing new.
+  local sha; sha=$(result '.skipped[0].sha')
+  jq -c --arg m "<!-- compose-next:compose-conflict:head=$sha -->" '[{body: ("hi\n\n" + $m)}]' <<< '[]' > "$SANDBOX/comments.json"
+  jq -c 'map(if .number == 2 then .labels += ["compose-conflict"] else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+  : > "$GH_STUB_LOG"
+  report GH_STUB_COMMENTS="$SANDBOX/comments.json"
+  ! grep -q "POST" "$GH_STUB_LOG" || { echo "    re-notified: $(cat "$GH_STUB_LOG")"; return 1; }
+  # Included again (say, after a rebase): the label is cleared.
+  jq -c 'map(if .number == 1 then .labels += ["compose-conflict"] else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+  : > "$GH_STUB_LOG"
+  report
+  grep -q "DELETE repos/acme/widgets/issues/1/labels/compose-conflict" "$GH_STUB_LOG" || { echo "    label not cleared"; return 1; }
+}
+
+test_report_names_the_queue_pr_in_the_comment() {
+  pr 1 compose 'echo one > app.txt'
+  pr 2 compose 'echo two > app.txt'
+  compose
+  # Capture the comment body through a wrapper stub that records -f arguments.
+  mkdir -p "$SANDBOX/bin"
+  cat > "$SANDBOX/bin/gh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" >> "$SANDBOX/args.log"
+exec "$HERE/bin/gh" "\$@"
+EOF
+  chmod +x "$SANDBOX/bin/gh"
+  (cd "$WORK" && PATH="$SANDBOX/bin:$PATH" env COMPOSE_LABELS=compose bash "$ACTION/report.sh" 2>> "$SANDBOX/log")
+  grep -q 'app.txt` — with #1' "$SANDBOX/args.log" || { echo "    comment does not name #1"; cat "$SANDBOX/args.log"; return 1; }
+  # shellcheck disable=SC2016
+  grep -q 'rebasing onto `main` alone will not clear' "$SANDBOX/args.log" || { echo "    advice does not match cause"; return 1; }
+}
+
+# ── runner ───────────────────────────────────────────────────────────────────
+
+pass=0
+fail=0
+for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
+  (
+    set -e
+    setup
+    "$t"
+  )
+  rc=$?
+  if (( rc == 0 )); then
+    echo "ok   $t"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $t"
+    if [[ -f "$(cat "$TOP/current")/log" ]]; then
+      sed 's/^/      | /' "$(cat "$TOP/current")/log" | tail -n 20
+    fi
+    fail=$((fail + 1))
+  fi
+done
+echo
+echo "$pass passed, $fail failed"
+(( fail == 0 ))

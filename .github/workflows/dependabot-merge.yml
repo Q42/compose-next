@@ -38,4 +38,4 @@ jobs:
             echo "::error::test did not conclude in time; not merging"
             exit 1
           fi
-          gh pr merge "$PR" --squash --delete-branch
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --squash --delete-branch

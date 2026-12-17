@@ -23,5 +23,8 @@ jobs:
         run: npm test
       - name: shellcheck drivers
         run: shellcheck drivers/*
+      # Dependabot cannot rebuild dist on its own PR with a token that
+      # re-triggers checks; the release workflow rebuilds it instead.
       - name: dist is up to date
+        if: github.actor != 'dependabot[bot]'
         run: npm run build && git diff --exit-code -- dist

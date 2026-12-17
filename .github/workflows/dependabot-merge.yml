@@ -1,0 +1,41 @@
+name: Dependabot merge
+
+# Merges a Dependabot PR once the Test workflow has passed on its head. Polls
+# the check rather than relying on repository auto-merge settings or rulesets,
+# so this works with nothing configured outside the repo. The weekly release
+# workflow rebuilds dist/ afterwards, which is why Test skips its dist
+# freshness check for Dependabot.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  merge:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for the test check, then merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          for i in $(seq 1 60); do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/check-runs" \
+              --jq '[.check_runs[] | select(.name == "test")][0].conclusion // ""')
+            case "$conclusion" in
+              success) break ;;
+              "") sleep 20 ;;
+              *) echo "::error::test concluded $conclusion; not merging"; exit 1 ;;
+            esac
+          done
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::test did not conclude in time; not merging"
+            exit 1
+          fi
+          gh pr merge "$PR" --squash --delete-branch

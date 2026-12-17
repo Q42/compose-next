@@ -14,6 +14,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck -x compose.sh mirror.sh report.sh lib.sh test/run.sh test/bin/gh
+        run: shellcheck -x -P SCRIPTDIR github/compose.sh github/mirror.sh github/report.sh github/lib.sh github/test/run.sh github/test/bin/gh
       - name: Unit tests (real git, stubbed gh)
-        run: bash test/run.sh
+        run: bash github/test/run.sh

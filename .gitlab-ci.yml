@@ -5,7 +5,7 @@ stages: [test, release]
 
 test:
   stage: test
-  image: node:22-alpine
+  image: node:24-alpine
   before_script:
     - apk add --no-cache bash git shellcheck
     - npm ci

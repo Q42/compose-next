@@ -6,7 +6,7 @@
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=20"
+    "node": ">=24"
   },
   "scripts": {
     "build": "ncc build src/github/main.ts -o dist/github --no-source-map-register && ncc build src/gitlab/main.ts -o dist/gitlab --no-source-map-register",

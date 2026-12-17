@@ -51,8 +51,8 @@ spec:
         Stage of the request job. `.post` with no `needs` waits for every
         earlier stage, so a red MR never asks to be composed.
     image:
-      default: node:22-alpine
-      description: Image with node 20+ and git, bash (or able to `apk add` them). Lockfile resolvers also need the package manager.
+      default: node:24-alpine
+      description: Image with node 24+ and git, bash (or able to `apk add` them). Lockfile resolvers also need the package manager.
     source:
       default: https://gitlab.com/q42/compose-next.git
       description: Where to fetch these scripts from.

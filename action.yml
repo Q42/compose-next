@@ -116,5 +116,5 @@ outputs:
       Empty for other events. Drive an "Included on <branch>" check with it.
 
 runs:
-  using: node20
+  using: node24
   main: dist/github/index.js

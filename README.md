@@ -320,7 +320,7 @@ check, and `checks` reads the head pipeline's status.
 
 ## Locally
 
-Needs node 20+, git, and a clone with `origin`. GitHub flow: run the action
+Needs node 24+, git, and a clone with `origin`. GitHub flow: run the action
 with `act`, or call the core from a script. GitLab flow:
 
 ```bash

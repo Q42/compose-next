@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# resolve-lockfile-npm — conflict resolver for package-lock.json.
+#
+# Runs after a merge stopped with conflicts, so package.json in the worktree
+# is already the merged one. npm (>= 5.7) resolves a package-lock.json that
+# contains conflict markers by itself; this just asks it to, without touching
+# node_modules. Needs npm on PATH and access to the registry.
+#
+# Invoked as: resolve-lockfile-npm <path>, cwd = worktree root. Must leave
+# <path> resolved and exit 0, or exit non-zero to report a real conflict.
+set -euo pipefail
+path=$1
+cd "$(dirname "$path")"
+npm install --package-lock-only --ignore-scripts --no-audit --no-fund --no-progress >&2

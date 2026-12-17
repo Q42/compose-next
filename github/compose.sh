@@ -39,6 +39,7 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 : "${COMPOSE_BASE:=main}"
 : "${COMPOSE_INCLUDE_FORKS:=false}"
 : "${COMPOSE_GENERATED_PATHS:=}"
+: "${COMPOSE_MERGE_DRIVERS:=}"
 : "${COMPOSE_HOLD_ON_FAILED_CHECKS:=false}"
 : "${COMPOSE_IGNORED_CHECKS:=}"
 : "${COMPOSE_EMPTY_QUEUE:=mirror}"
@@ -98,6 +99,69 @@ is_auto_resolved() {
     fi
   done
   return 1
+}
+
+# ---------------------------------------------------------------------------
+# Merge drivers: `<pattern> <driver>` per line of COMPOSE_MERGE_DRIVERS, with
+# gitattributes pattern syntax. Two mechanisms behind one input:
+#
+#   union, sorted-union   real git merge drivers (textual, during the merge)
+#   base, lockfile-*,     resolvers, run AFTER the merge stopped with
+#   custom:<path>         conflicts, on the worktree where everything else is
+#                         already merged — a lockfile tool needs the merged
+#                         package.json next to it, and git invokes merge
+#                         drivers on temp files before the worktree is updated.
+#
+# Rules go into the repository's info/attributes, never the tree, so a
+# labelled PR cannot add a rule that waves its own conflicts through. Driver
+# scripts come from this action; a custom resolver is read from BASE's tree
+# before any PR is merged, for the same reason.
+# ---------------------------------------------------------------------------
+DRIVERS="$(cd "$SCRIPT_DIR/../drivers" && pwd)"
+export COMPOSE_BASE_SHA=$base_sha
+ATTRIBUTES=$(git -C "$WT" rev-parse --git-path info/attributes)
+mkdir -p "$(dirname "$ATTRIBUTES")" "$TMP/custom"
+: > "$ATTRIBUTES"
+git -C "$WT" config merge.sorted-union.name "union, sorted"
+git -C "$WT" config merge.sorted-union.driver "bash '$DRIVERS/sorted-union' %O %A %B"
+custom_count=0
+while IFS= read -r rule; do
+  rule="${rule%%#*}"
+  rule="${rule#"${rule%%[![:space:]]*}"}"
+  rule="${rule%"${rule##*[![:space:]]}"}"
+  if [[ -z $rule ]]; then
+    continue
+  fi
+  pattern=${rule%%[[:space:]]*}
+  driver=${rule##*[[:space:]]}
+  case "$driver" in
+    union|sorted-union)
+      echo "$pattern merge=$driver" >> "$ATTRIBUTES" ;;
+    base|lockfile-npm|lockfile-pnpm|lockfile-yarn)
+      echo "$pattern compose-resolver=$driver" >> "$ATTRIBUTES" ;;
+    custom:*)
+      custom_count=$((custom_count + 1))
+      script="$TMP/custom/$custom_count"
+      if ! git show "$base_sha:${driver#custom:}" > "$script" 2>/dev/null; then
+        err "merge driver '$driver': ${driver#custom:} not found on $BASE"
+        exit 1
+      fi
+      chmod +x "$script"
+      echo "$pattern compose-resolver=custom-$custom_count" >> "$ATTRIBUTES" ;;
+    *)
+      err "merge driver '$driver' for '$pattern' is not one of union, sorted-union, base, lockfile-npm, lockfile-pnpm, lockfile-yarn, custom:<path>"
+      exit 1 ;;
+  esac
+done <<< "${COMPOSE_MERGE_DRIVERS:-}"
+
+# resolver_for <path> — the resolver name for a path, or "" when none applies.
+resolver_for() {
+  local value
+  value=$(git check-attr compose-resolver -- "$1" | sed 's/^.*: compose-resolver: //')
+  case "$value" in
+    unspecified|unset|"") echo "" ;;
+    *) echo "$value" ;;
+  esac
 }
 
 # ---------------------------------------------------------------------------
@@ -195,19 +259,22 @@ unmerged_paths() {
   git ls-files -u | cut -f2 | sort -u
 }
 
-# Resolve a conflicted merge IF every conflicting path is auto-resolvable, by
-# taking base's copy of each declared path, whole rather than per file (so a
-# derived pair stays consistent). Returns 1 and changes nothing if anything
-# else conflicts.
-resolve_generated_conflicts() {
+# Resolve a conflicted merge IF every conflicting path has a way out: a
+# generated path (whole declared path back to base's copy, so a derived pair
+# stays consistent) or a resolver from the merge-driver rules. Returns 1 if
+# anything else conflicts or a resolver fails; the PR is then skipped and the
+# remaining conflict reported as usual.
+resolve_conflicts() {
   local -a unmerged=()
   while IFS= read -r p; do unmerged+=("$p"); done < <(unmerged_paths)
   if [[ ${#unmerged[@]} -eq 0 ]]; then
     return 1 # the merge failed for a reason other than a conflict
   fi
-  local p g
+  local p g resolver
   for p in "${unmerged[@]}"; do
-    is_auto_resolved "$p" || return 1
+    if ! is_auto_resolved "$p" && [[ -z "$(resolver_for "$p")" ]]; then
+      return 1
+    fi
   done
   for g in "${AUTO_PATHS[@]}"; do
     for p in "${unmerged[@]}"; do
@@ -220,8 +287,28 @@ resolve_generated_conflicts() {
       fi
     done
   done
+  for p in "${unmerged[@]}"; do
+    if is_auto_resolved "$p"; then
+      continue
+    fi
+    resolver=$(resolver_for "$p")
+    case "$resolver" in
+      base)
+        if git rev-parse -q --verify "$base_sha:$p" >/dev/null 2>&1; then
+          git checkout -q "$base_sha" -- "$p"
+        else
+          git rm -q -- "$p"
+        fi ;;
+      custom-*)
+        bash "$TMP/custom/${resolver#custom-}" "$p" || return 1
+        git add -- "$p" ;;
+      *)
+        bash "$DRIVERS/resolve-$resolver" "$p" || return 1
+        git add -- "$p" ;;
+    esac
+    log "resolved $p with $resolver"
+  done
   [[ -z "$(git ls-files -u)" ]] || return 1
-  log "resolved conflicts in generated paths to $BASE's copy: ${unmerged[*]}"
 }
 
 merge_pr() {
@@ -229,7 +316,7 @@ merge_pr() {
   if git merge -q --no-ff --no-edit -m "Compose #$n" "$head" >&2; then
     return 0
   fi
-  if resolve_generated_conflicts; then
+  if resolve_conflicts; then
     git commit -q --no-edit >&2
     return 0
   fi

@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# resolve-lockfile-pnpm — conflict resolver for pnpm-lock.yaml.
+#
+# Runs after a merge stopped with conflicts, so package.json files in the
+# worktree are already merged. pnpm resolves a pnpm-lock.yaml that contains
+# conflict markers by itself; this asks it to, lockfile only. Needs pnpm on
+# PATH and access to the registry.
+#
+# Invoked as: resolve-lockfile-pnpm <path>, cwd = worktree root.
+set -euo pipefail
+path=$1
+cd "$(dirname "$path")"
+pnpm install --lockfile-only --ignore-scripts >&2

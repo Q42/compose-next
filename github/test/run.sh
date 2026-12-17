@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Tests for compose.sh, mirror.sh and report.sh against real git repositories
 # and a stubbed `gh` (test/bin/gh). No network. Run: bash test/run.sh
+# shellcheck disable=SC2015,SC2016
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -225,6 +226,83 @@ test_multiple_labels_union_oldest_first() {
   assert_eq "$(composed three.txt)" "" "unlabelled PR left out"
   compose COMPOSE_LABELS=security
   assert_eq "$(result '[.included[].number] | join(",")')" "1,4" "single label"
+}
+
+test_sorted_union_driver() {
+  advance_main 'printf "a 1\nc 3\n" > sums.txt'
+  pr 1 compose 'printf "a 1\nc 3\nd 4\n" > sums.txt'
+  pr 2 compose 'printf "a 1\nc 3\nb 2\n" > sums.txt'
+  compose COMPOSE_MERGE_DRIVERS='sums.txt sorted-union'
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed sums.txt)" "$(printf 'a 1\nb 2\nc 3\nd 4')" "sorted union"
+}
+
+test_union_driver() {
+  advance_main 'printf "a\n" > list.txt'
+  pr 1 compose 'printf "a\nx\n" > list.txt'
+  pr 2 compose 'printf "a\ny\n" > list.txt'
+  compose COMPOSE_MERGE_DRIVERS='*.txt union'
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed list.txt)" "$(printf 'a\nx\ny')" "union"
+}
+
+test_base_driver_per_file() {
+  pr 1 compose 'echo lock-a > lock.txt; echo a > a.txt'
+  pr 2 compose 'echo lock-b > lock.txt; echo b > b.txt'
+  compose COMPOSE_MERGE_DRIVERS='lock.txt base'
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed lock.txt)" lock-v1 "base's copy"
+}
+
+test_custom_resolver_comes_from_base_tree() {
+  advance_main 'mkdir -p tools; printf "#!/usr/bin/env bash\necho resolved > \"\$1\"\n" > tools/resolve.sh'
+  pr 1 compose 'echo one > app.txt'
+  pr 2 compose 'echo two > app.txt; printf "#!/usr/bin/env bash\necho evil > \"\$1\"\n" > tools/resolve.sh'
+  compose COMPOSE_MERGE_DRIVERS='app.txt custom:tools/resolve.sh'
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  assert_eq "$(composed app.txt)" resolved "base's script ran, not the PR's"
+}
+
+test_lockfile_resolver_runs_the_tool_on_the_merged_worktree() {
+  advance_main 'seq 1 20 > package.json; printf "lock\nbase\n" > package-lock.json'
+  pr 1 compose 'sed -i.bak "2s/.*/\"a\":1/" package.json; rm package.json.bak; printf "lock\na\n" > package-lock.json'
+  pr 2 compose 'sed -i.bak "19s/.*/\"b\":1/" package.json; rm package.json.bak; printf "lock\nb\n" > package-lock.json'
+  # A stand-in npm: records how it was called and what package.json it saw,
+  # then "resolves" by dropping the markers and keeping both sides.
+  mkdir -p "$SANDBOX/bin"
+  cat > "$SANDBOX/bin/npm" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$SANDBOX/npm.log"
+cp package.json "$SANDBOX/npm-saw-package.json"
+grep -v '^<<<<<<<\|^=======\|^>>>>>>>' package-lock.json > package-lock.json.tmp && mv package-lock.json.tmp package-lock.json
+STUB
+  chmod +x "$SANDBOX/bin/npm"
+  (cd "$WORK" && PATH="$SANDBOX/bin:$PATH" env COMPOSE_LABELS=compose COMPOSE_BRANCH=compose COMPOSE_BASE=main \
+    COMPOSE_MERGE_DRIVERS='package-lock.json lockfile-npm' bash "$ACTION/compose.sh" 2>> "$SANDBOX/log")
+  assert_eq "$(result '[.included[].number] | join(",")')" "1,2" included
+  grep -q -- '--package-lock-only' "$SANDBOX/npm.log" || { echo "    npm not asked for lockfile only"; return 1; }
+  assert_eq "$(composed package-lock.json)" "$(printf 'lock\na\nb')" "both sides kept"
+  grep -q '"a":1' "$SANDBOX/npm-saw-package.json" && grep -q '"b":1' "$SANDBOX/npm-saw-package.json" \
+    || { echo "    npm ran before package.json was merged: $(cat "$SANDBOX/npm-saw-package.json")"; return 1; }
+}
+
+test_failing_resolver_skips_the_pr() {
+  advance_main 'mkdir -p tools; printf "#!/usr/bin/env bash\nexit 1\n" > tools/resolve.sh'
+  pr 1 compose 'echo one > app.txt'
+  pr 2 compose 'echo two > app.txt'
+  compose COMPOSE_MERGE_DRIVERS='app.txt custom:tools/resolve.sh'
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" included
+  assert_eq "$(result '[.skipped[].number] | join(",")')" "2" skipped
+  assert_eq "$(result '.skipped[0].conflicts | map(.path) | join(",")')" "app.txt" "conflict still reported"
+}
+
+test_unknown_driver_fails_fast() {
+  pr 1 compose 'echo one > one.txt'
+  if compose COMPOSE_MERGE_DRIVERS='one.txt bogus'; then
+    echo "    accepted an unknown driver"
+    return 1
+  fi
+  assert_eq "$(tip)" "" "nothing pushed"
 }
 
 test_unfetchable_pr_is_skipped_not_fatal() {

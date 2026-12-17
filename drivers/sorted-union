@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# sorted-union — git merge driver: union of both sides, then `sort -u`.
+# For files that are sets of independent lines kept sorted (go.sum, lists).
+# Invoked by git as: sorted-union %O %A %B  (ancestor, ours, theirs); the
+# result must be written to %A.
+set -euo pipefail
+ancestor=$1 ours=$2 theirs=$3
+git merge-file -p --union "$ours" "$ancestor" "$theirs" | sort -u > "$ours.compose-tmp"
+mv "$ours.compose-tmp" "$ours"

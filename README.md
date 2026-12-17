@@ -125,6 +125,30 @@ branch must regenerate those files, or the branch serves base's copy while
 claiming the PR is included. Lockfiles usually do not qualify. Better still,
 stop committing the file.
 
+**Merge drivers are pluggable.** `merge-drivers` maps gitattributes patterns
+to drivers:
+
+```yaml
+merge-drivers: |
+  go.sum            sorted-union
+  pnpm-lock.yaml    lockfile-pnpm
+  CHANGELOG.md      custom:scripts/merge-changelog.sh
+```
+
+`union` and `sorted-union` are real git merge drivers. `base`,
+`lockfile-npm`, `lockfile-pnpm`, `lockfile-yarn` and `custom:<path>` are
+resolvers that run after the merge stopped with conflicts, on the worktree,
+where everything else is already merged. That distinction matters: git
+invokes merge drivers on temp files before updating the worktree, so a
+lockfile tool run as a driver would regenerate against the old
+`package.json`. The lockfile resolvers use the package manager's own
+conflict resolution (`npm install --package-lock-only`, `pnpm install
+--lockfile-only`, `yarn install`) and need the tool and registry access in
+the compose job. A custom resolver gets the conflicted path as its argument
+and must leave it resolved; it is read from base's tree before any PR
+merges. Rules go into `info/attributes`, not the tree, so a PR cannot add
+one. A failing resolver skips the PR like any other conflict.
+
 **Forks are out by default.** Whatever deploys the branch runs that code
 with your credentials. `include-forks: true` opts in.
 
@@ -181,6 +205,7 @@ once skipped stays held by its own red check.
 | `token` | `github.token` | Lists, pushes, labels, comments. Pass the same one to `actions/checkout`. |
 | `include-forks` | `false` | Compose fork PRs. |
 | `generated-paths` | | Paths whose conflicts resolve to base's copy. See caveat above. |
+| `merge-drivers` | | `<pattern> <driver>` per line. See merge drivers above. |
 | `hold-on-failed-checks` | `false` | Leave out PRs with a failed check or status. |
 | `ignored-checks` | | Check names to ignore for that. |
 | `empty-queue` | `mirror` | `mirror` keeps a copy of base; `delete` removes the branch. |
@@ -247,9 +272,7 @@ network.
 
 - Landing: fast-forward base to the composed tip once it has proven itself,
   closing every included PR as merged. Separate action, next.
-- Lockfile merge drivers. Two dependency bumps on one lockfile usually
-  conflict and the second is skipped. `generated-paths` covers it only when
-  your build regenerates the file.
+- Cargo, Go module and other lockfile resolvers. `custom:` covers them.
 
 ## License
 

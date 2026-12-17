@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# resolve-lockfile-yarn — conflict resolver for yarn.lock.
+#
+# Runs after a merge stopped with conflicts, so package.json files in the
+# worktree are already merged. Both Yarn classic and Yarn berry resolve a
+# yarn.lock that contains conflict markers on install; berry can do it
+# without installing anything. Needs yarn on PATH and registry access.
+#
+# Invoked as: resolve-lockfile-yarn <path>, cwd = worktree root.
+set -euo pipefail
+path=$1
+cd "$(dirname "$path")"
+case "$(yarn --version)" in
+  1.*) yarn install --ignore-scripts --non-interactive >&2 ;;
+  *)   yarn install --mode=update-lockfile >&2 ;;
+esac

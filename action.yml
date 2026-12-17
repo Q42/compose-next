@@ -41,6 +41,15 @@ inputs:
       rebuilt by whatever builds the composed branch (e.g. generated clients,
       bundled docs). Not lockfiles, unless your build regenerates them.
     default: ""
+  merge-drivers:
+    description: >-
+      One rule per line: `<pattern> <driver>`, gitattributes pattern syntax.
+      Drivers: `union`, `sorted-union` (textual, during the merge); `base`,
+      `lockfile-npm`, `lockfile-pnpm`, `lockfile-yarn`, `custom:<path>`
+      (resolvers, run on the worktree after the merge stopped, so a lockfile
+      tool sees the merged package.json). Rules live in info/attributes, not
+      the tree; a custom resolver is read from base before any PR merges.
+    default: ""
   hold-on-failed-checks:
     description: >-
       Leave out a PR whose head has a conclusively failed check run or commit
@@ -125,6 +134,7 @@ runs:
         COMPOSE_BASE: ${{ inputs.base }}
         COMPOSE_INCLUDE_FORKS: ${{ inputs.include-forks }}
         COMPOSE_GENERATED_PATHS: ${{ inputs.generated-paths }}
+        COMPOSE_MERGE_DRIVERS: ${{ inputs.merge-drivers }}
         COMPOSE_HOLD_ON_FAILED_CHECKS: ${{ inputs.hold-on-failed-checks }}
         COMPOSE_IGNORED_CHECKS: ${{ inputs.ignored-checks }}
         COMPOSE_EMPTY_QUEUE: ${{ inputs.empty-queue }}

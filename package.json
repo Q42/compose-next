@@ -1,0 +1,27 @@
+{
+  "name": "compose-next",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Recompute a branch as base plus every open PR carrying a label. GitHub Action and GitLab CI/CD component.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "ncc build src/github/main.ts -o dist/github --no-source-map-register && ncc build src/gitlab/main.ts -o dist/gitlab --no-source-map-register",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- dist"
+  },
+  "dependencies": {
+    "@actions/core": "^1.11.1",
+    "@actions/github": "^6.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@vercel/ncc": "^0.38.3",
+    "typescript": "^5.7.0",
+    "vitest": "^3.0.0"
+  }
+}

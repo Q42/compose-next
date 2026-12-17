@@ -5,13 +5,15 @@ stages: [test, release]
 
 test:
   stage: test
-  image: alpine:3.21
+  image: node:22-alpine
   before_script:
-    - apk add --no-cache bash git jq curl shellcheck
+    - apk add --no-cache bash git shellcheck
+    - npm ci
   script:
-    - shellcheck -x -P SCRIPTDIR github/*.sh github/test/run.sh github/test/bin/gh gitlab/*.sh gitlab/test/run.sh gitlab/test/bin/curl drivers/*
-    - bash github/test/run.sh
-    - bash gitlab/test/run.sh
+    - npm run typecheck
+    - npm test
+    - shellcheck drivers/*
+    - npm run build && git diff --exit-code -- dist
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH

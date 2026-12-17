@@ -6,8 +6,8 @@ once without them overwriting each other.
 
 Label a PR: it is on the branch. Unlabel, close or merge it: it is gone.
 
-A GitHub Action and a GitLab CI/CD component, written separately and kept in
-sync against [`SPEC.md`](SPEC.md).
+A GitHub Action and a GitLab CI/CD component sharing one TypeScript core,
+with [`SPEC.md`](SPEC.md) as the contract.
 
 **GitHub**
 
@@ -318,20 +318,22 @@ Differences from the GitHub flow, all in `SPEC.md`: the composed branch runs
 its own CI config (nothing is restored from base), there is no per-MR status
 check, and `checks` reads the head pipeline's status.
 
-Locally, `COMPOSE_TOKEN=… CI_API_V4_URL=… CI_PROJECT_ID=… COMPOSE_DRY_RUN=true
-bash gitlab/compose.sh`. Tests: `bash gitlab/test/run.sh`.
-
 ## Locally
 
-Needs `git`, `gh` (authenticated), `jq`, a clone with `origin`.
+Needs node 20+, git, and a clone with `origin`. GitHub flow: run the action
+with `act`, or call the core from a script. GitLab flow:
 
 ```bash
-GITHUB_REPOSITORY=you/repo COMPOSE_LABELS=staging COMPOSE_BRANCH=staging \
-COMPOSE_DRY_RUN=true bash github/compose.sh && jq . compose-result.json
+COMPOSE_TOKEN=… CI_API_V4_URL=https://gitlab.com/api/v4 CI_PROJECT_ID=… \
+COMPOSE_LABELS=compute-next COMPOSE_BRANCH=compute-next COMPOSE_DRY_RUN=true \
+node dist/gitlab/index.js
 ```
 
-Tests: `bash github/test/run.sh`. Real git repositories, stubbed `gh`, no
-network.
+Development: `npm ci`, `npm test` (vitest, real git repositories, in-memory
+forges, no network), `npm run build` to refresh `dist/` (committed; CI checks
+it is current). `src/core` is the merge loop, drivers and trailers;
+`src/github` and `src/gitlab` are each forge's listing, check state, labels,
+comments and entrypoint.
 
 ## Not included
 

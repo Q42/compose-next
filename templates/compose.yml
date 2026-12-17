@@ -51,8 +51,8 @@ spec:
         Stage of the request job. `.post` with no `needs` waits for every
         earlier stage, so a red MR never asks to be composed.
     image:
-      default: alpine:3.21
-      description: Image with (or able to `apk add`) bash, git, jq, curl.
+      default: node:22-alpine
+      description: Image with node 20+ and git, bash (or able to `apk add` them). Lockfile resolvers also need the package manager.
     source:
       default: https://gitlab.com/q42/compose-next.git
       description: Where to fetch these scripts from.
@@ -125,17 +125,13 @@ spec:
     GIT_COMMITTER_NAME: $[[ inputs.git-user-name ]]
     GIT_COMMITTER_EMAIL: $[[ inputs.git-user-email ]]
   before_script:
-    - command -v apk >/dev/null && apk add --no-cache bash git jq curl >/dev/null || true
+    - command -v apk >/dev/null && apk add --no-cache bash git >/dev/null || true
     - rm -rf /tmp/compose-next && git clone -q --depth 1 --branch "$[[ inputs.version ]]" "$[[ inputs.source ]]" /tmp/compose-next
   script:
     - |
-      export COMPOSE_TOKEN="${!COMPOSE_TOKEN_VARIABLE:-}"
-      if [ -z "$COMPOSE_TOKEN" ]; then
-        echo "$COMPOSE_TOKEN_VARIABLE is not set. It must be a PROTECTED variable, so this job only has it on a protected ref."
-        exit 1
-      fi
+      eval "export COMPOSE_TOKEN=\${$COMPOSE_TOKEN_VARIABLE:-}"
       export COMPOSE_PUSH_URL="https://oauth2:${COMPOSE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
-      bash /tmp/compose-next/gitlab/run.sh
+      node /tmp/compose-next/dist/gitlab/index.js
   artifacts:
     when: always
     paths: [compose-result.json]

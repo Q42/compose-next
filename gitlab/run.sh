@@ -28,7 +28,8 @@ jq -r '
   (.skipped[]  | "  skipped   !\(.number) (\(.sha[0:7])) \(.title) — "
     + (if (.conflicts | length) == 0 then "does not merge cleanly"
        else "conflicts on " + (.conflicts | map("\(.path) (with \(.with | join(", ")))") | join(", ")) end)),
-  (.held[]     | "  held back !\(.number) (\(.sha[0:7])) \(.title) — pipeline \(.status)"),
+  (.held[]     | "  held back !\(.number) (\(.sha[0:7])) \(.title) — pipeline \(if .status == "" then .state else .status end)"),
+  (.included[] | select(.stale) | "  (!\(.number) is at its previously composed commit; newest \(.head[0:7]) pipeline \(.status // .head_state))"),
   (if .mirrored then "  composing failed — \(.branch) mirrors \(.base)"
    elif (.included | length) == 0 then
      (if .deleted then "  nothing labelled — \(.branch) deleted" else "  nothing merged — \(.branch) mirrors \(.base)" end)

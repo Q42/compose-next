@@ -39,13 +39,19 @@ pins it; a test name appears in both `github/test/run.sh` and
 | K9 | A failing resolver skips the PR; the conflict is reported as usual. | `test_failing_resolver_skips_the_pr` |
 | K10 | An unknown driver name fails the run before anything is pushed. | `test_unknown_driver_fails_fast` |
 
-## Holding
+## Checks
 
 | # | Rule | Test |
 | - | ---- | ---- |
-| H1 | Opt-in: a PR whose head has a conclusively failed check (GitHub: check run or status `failure`; GitLab: head pipeline `failed`) is held. Anything else, including unknown or unreadable, is not. | `test_failed_checks_hold_a_pr_back` |
-| H2 | Held is recorded separately from skipped and gets no label and no comment. | `test_failed_checks_hold_a_pr_back`, report tests |
-| H3 | GitHub only: `ignored-checks` names checks that never hold (for the inclusion check itself). | `test_failed_checks_hold_a_pr_back` |
+| H1 | `checks` is `ignore` (default), `hold-failed` or `require-passed`; anything else fails before pushing. The state of a head is `passed`, `failed`, `pending` or `unknown` (GitHub: check runs + commit statuses; GitLab: head pipeline, matched on SHA). | `test_failed_checks_hold_a_pr_back` |
+| H2 | `hold-failed` holds only `failed`. Pending and unknown compose. | `test_failed_checks_hold_a_pr_back` |
+| H3 | `require-passed` composes only `passed`. A not-passed head whose PR was composed last time is composed at that previous commit instead (`stale: true`, `head`, `head_state`), so a push never undeploys a PR. With no previous commit it is held. | `test_require_passed_holds_without_a_previous_green_commit`, `test_require_passed_keeps_the_last_green_commit_while_a_newer_one_is_checked` |
+| H4 | A head that was itself composed last time stays composed whatever its checks say now. | `test_require_passed_keeps_a_recomposed_commit_whose_checks_rerun` |
+| H5 | A previous commit that can no longer be fetched holds the PR; it is not reported as a conflict. | `test_require_passed_holds_when_the_previous_commit_is_unreachable` |
+| H6 | Held is recorded separately from skipped and gets no label and no comment. | report tests |
+| H7 | Memory lives in the composed commit's message, as `Composed: #<n> <sha>[ since <commit>]` trailers (`!<n>` on GitLab). Nothing is added to the tree. `since` is the composition a commit first appeared in. | `test_require_passed_keeps_the_last_green_commit_while_a_newer_one_is_checked` |
+| H8 | GitHub only: `ignored-checks` names checks that never count (for the inclusion check itself). | `test_failed_checks_hold_a_pr_back` |
+| H9 | GitLab only: the MR named in `COMPOSE_RECONCILE_REASON` is waited for, up to `pipeline-wait` seconds, while pending. Its pipeline is still running when it requests a reconcile, because the request job is part of it. | `test_reconcile_requester_waits_for_its_own_pipeline` |
 
 ## Reporting
 
@@ -76,9 +82,13 @@ Both flows write the same JSON (`compose-result.json`):
 branch, base, base_sha, tree, commit, changed, pushed, deleted, mirrored,
 included[]: {number, sha, title, url}
 skipped[]:  {number, sha, title, url, conflicts[]: {path, with[]}}
-held[]:     {number, sha, title, url, checks[]}   (GitHub)
-            {number, sha, title, url, status}     (GitLab)
+held[]:     {number, sha, title, url, state, checks[]}   (GitHub)
+            {number, sha, title, url, state, status}     (GitLab)
 ```
+
+An included entry carries `since` when the same commit was composed before,
+and `stale: true, head, head_state` (plus `checks` / `status`) when it is a
+previously composed commit standing in for a newer, not-yet-green head.
 
 `with` holds `"#12"` / `"!12"` or the base branch name.
 
@@ -91,6 +101,6 @@ held[]:     {number, sha, title, url, checks[]}   (GitHub)
 | Triggers | `pull_request_target` label/sync/close events, push to base, schedule, dispatch. Label changes by `GITHUB_TOKEN` start no workflow. | No label events. Push to base, a trigger job from MR pipelines, and a schedule (required). |
 | Write token | `GITHUB_TOKEN` in a `pull_request_target` job; the workflow file comes from base. | A protected project access token, so it is absent from MR pipelines, which run the MR's own config. The request job carries only a trigger token. |
 | Per-PR status | `this-pr-status` output and an inclusion check job on the PR. | None; the label and comment are the signal. |
-| Hold signal | check runs + commit statuses for the head SHA; `ignored-checks` | head pipeline status for the head SHA |
+| Check signal | check runs + commit statuses for the head SHA; `ignored-checks` | head pipeline status for the head SHA; waits for the reconcile requester |
 | Fork detection | `isCrossRepository` | `source_project_id != CI_PROJECT_ID` |
 | Push auth | checkout's credential helper | `COMPOSE_PUSH_URL` with the token; output scrubbed |

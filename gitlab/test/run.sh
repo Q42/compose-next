@@ -53,7 +53,7 @@ mr() {
   git -C "$WORK" worktree add -q --detach "$tmp" "${MR_BASE:-origin/main}"
   (cd "$tmp" && eval "$cmds" && git add -A && git commit -qm "MR $n")
   sha=$(git -C "$tmp" rev-parse HEAD)
-  git -C "$tmp" push -q origin "HEAD:refs/merge-requests/$n/head"
+  git -C "$tmp" push -q -f origin "HEAD:refs/merge-requests/$n/head"
   git -C "$WORK" worktree remove --force "$tmp"
   list_mr "$n" "$sha" "$label" 42
 }
@@ -305,20 +305,133 @@ test_fork_prs_are_excluded_by_default() {
   assert_eq "$(result '[.included[].number] | join(",")')" "1" "included when opted in"
 }
 
+# update_mr <iid> <shell commands> — a new head on top of the MR's current one.
+update_mr() {
+  local n=$1 cmds=$2 sha tmp
+  tmp="$SANDBOX/mr-$n-update"
+  git -C "$WORK" fetch -q origin '+refs/merge-requests/*:refs/merge-requests/*'
+  git -C "$WORK" worktree add -q --detach "$tmp" "refs/merge-requests/$n/head"
+  (cd "$tmp" && eval "$cmds" && git add -A && git commit -qm "MR $n update")
+  sha=$(git -C "$tmp" rev-parse HEAD)
+  git -C "$tmp" push -q origin "HEAD:refs/merge-requests/$n/head"
+  git -C "$WORK" worktree remove --force "$tmp"
+  jq -c --argjson n "$n" --arg sha "$sha" 'map(if .iid == $n then .sha = $sha else . end)' "$MRS" > "$MRS.tmp" && mv "$MRS.tmp" "$MRS"
+}
+mr_sha() { jq -r --argjson n "$1" '.[] | select(.iid == $n) | .sha' "$MRS"; }
+pipeline_for() { # <sha> <status> — adds/replaces the stubbed pipeline for that commit
+  local f="$SANDBOX/pipelines.json"
+  [[ -f $f ]] || echo '[]' > "$f"
+  jq -c --arg sha "$1" --arg st "$2" 'map(select(.sha != $sha)) + [{sha: $sha, status: $st}]' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  export GL_STUB_PIPELINES="$f"
+}
+
 test_failed_checks_hold_a_pr_back() {
   mr 1 compose 'echo one > one.txt'
-  local sha; sha=$(jq -r '.[0].sha' "$MRS")
-  jq -nc --arg sha "$sha" '[{sha: "0000000000000000000000000000000000000000", status: "success"}, {sha: $sha, status: "failed"}]' > "$SANDBOX/pipelines.json"
-  compose GL_STUB_PIPELINES="$SANDBOX/pipelines.json" COMPOSE_HOLD_ON_FAILED_PIPELINE=true
+  pipeline_for "$(mr_sha 1)" failed
+  compose COMPOSE_CHECKS=hold-failed
   assert_eq "$(result '[.held[].number] | join(",")')" "1" held
-  assert_eq "$(result '.held[0].status')" failed "records the status"
+  assert_eq "$(result '.held[0].state')" failed
+  assert_eq "$(result '.held[0].status')" failed "records the pipeline status"
   assert_eq "$(result '.included | length')" 0
-  jq -nc --arg sha "$sha" '[{sha: $sha, status: "running"}]' > "$SANDBOX/pipelines.json"
-  compose GL_STUB_PIPELINES="$SANDBOX/pipelines.json" COMPOSE_HOLD_ON_FAILED_PIPELINE=true
-  assert_eq "$(result '[.included[].number] | join(",")')" "1" "running does not hold"
-  jq -nc --arg sha "$sha" '[{sha: $sha, status: "failed"}]' > "$SANDBOX/pipelines.json"
-  compose GL_STUB_PIPELINES="$SANDBOX/pipelines.json"
-  assert_eq "$(result '[.included[].number] | join(",")')" "1" "off by default"
+  pipeline_for "$(mr_sha 1)" running
+  compose COMPOSE_CHECKS=hold-failed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "running does not hold under hold-failed"
+  pipeline_for "$(mr_sha 1)" failed
+  compose
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "ignore by default"
+  if compose COMPOSE_CHECKS=bogus; then echo "    accepted an unknown checks mode"; return 1; fi
+}
+
+test_require_passed_holds_without_a_previous_green_commit() {
+  mr 1 compose 'echo one > one.txt'
+  pipeline_for "$(mr_sha 1)" running
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=0
+  assert_eq "$(result '[.held[].number] | join(",")')" "1" "running holds"
+  assert_eq "$(result '.held[0].state')" pending
+  echo '[]' > "$SANDBOX/pipelines.json"
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=0
+  assert_eq "$(result '.held[0].state')" unknown "no pipeline is unknown, holds"
+  pipeline_for "$(mr_sha 1)" success
+  compose COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "success composes"
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -qx "Composed: !1 $(mr_sha 1)" || { echo "    trailer missing"; return 1; }
+}
+
+test_require_passed_keeps_the_last_green_commit_while_a_newer_one_is_checked() {
+  mr 1 compose 'echo one > one.txt'
+  local a; a=$(mr_sha 1)
+  pipeline_for "$a" success
+  compose COMPOSE_CHECKS=require-passed
+  local first; first=$(tip)
+  update_mr 1 'echo two > one.txt'
+  local b; b=$(mr_sha 1)
+  pipeline_for "$b" running
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=0
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "still included"
+  assert_eq "$(result '.included[0].sha')" "$a" "at the previously composed commit"
+  assert_eq "$(result '.included[0].stale')" true
+  assert_eq "$(result '.included[0].head')" "$b"
+  assert_eq "$(result '.included[0].status')" running
+  assert_eq "$(tip)" "$first" "nothing to push: same tree as before"
+  pipeline_for "$b" success
+  compose COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '.included[0].sha')" "$b"
+  assert_eq "$(composed one.txt)" two
+  local second; second=$(tip)
+  mr 2 compose 'echo three > three.txt'
+  pipeline_for "$(mr_sha 2)" success
+  compose COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '.included[0].since')" "$second" "since points at the composition it first appeared in"
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -qx "Composed: !1 $b since $second" || { echo "    since trailer missing"; return 1; }
+}
+
+test_require_passed_keeps_a_recomposed_commit_whose_checks_rerun() {
+  mr 1 compose 'echo one > one.txt'
+  pipeline_for "$(mr_sha 1)" success
+  compose COMPOSE_CHECKS=require-passed
+  pipeline_for "$(mr_sha 1)" running
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=0
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "same commit stays"
+  assert_eq "$(result '.included[0].stale // false')" false
+}
+
+test_require_passed_holds_when_the_previous_commit_is_unreachable() {
+  mr 1 compose 'echo one > one.txt'
+  pipeline_for "$(mr_sha 1)" success
+  compose COMPOSE_CHECKS=require-passed
+  jq -c 'map(select(.iid != 1))' "$MRS" > "$MRS.tmp" && mv "$MRS.tmp" "$MRS"
+  mr 1 compose 'echo rewritten > one.txt'
+  # …and so does the local clone (a fresh CI checkout would never have had
+  # it; git skips the transfer when the wanted object is already local).
+  git -C "$ORIGIN" reflog expire --expire=now --all 2>/dev/null || true
+  git -C "$ORIGIN" gc -q --prune=now
+  git -C "$WORK" update-ref -d refs/compose/1
+  git -C "$WORK" update-ref -d refs/merge-requests/1/head
+  git -C "$WORK" reflog expire --expire=now --all 2>/dev/null || true
+  git -C "$WORK" gc -q --prune=now
+  pipeline_for "$(mr_sha 1)" running
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=0
+  assert_eq "$(result '[.held[].number] | join(",")')" "1" "held, not skipped"
+  assert_eq "$(result '.skipped | length')" 0
+}
+
+test_reconcile_requester_waits_for_its_own_pipeline() {
+  # The request job runs inside the MR pipeline, so the pipeline is still
+  # running when the reconcile starts. The composer waits for the MR that
+  # asked, briefly, instead of composing its previous commit.
+  mr 1 compose 'echo one > one.txt'
+  local a; a=$(mr_sha 1)
+  pipeline_for "$a" running
+  ( sleep 6; pipeline_for "$a" success ) &
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=30 COMPOSE_RECONCILE_REASON='!1'
+  wait
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "composed after the wait"
+  grep -q 'requested this reconcile; waited' "$SANDBOX/log" || { echo "    did not wait"; return 1; }
+  # Not the requester: no waiting, held immediately.
+  mr 2 compose 'echo two > two.txt'
+  pipeline_for "$(mr_sha 2)" running
+  compose COMPOSE_CHECKS=require-passed COMPOSE_PIPELINE_WAIT=30 COMPOSE_RECONCILE_REASON='!1'
+  assert_eq "$(result '[.held[].number] | join(",")')" "2"
 }
 
 test_empty_queue_delete_mode() {

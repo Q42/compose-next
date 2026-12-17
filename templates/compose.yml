@@ -66,9 +66,21 @@ spec:
     merge-drivers:
       default: ""
       description: "`<pattern> <driver>` per line. See README."
-    hold-on-failed-pipeline:
-      default: "false"
-      description: Leave out an MR whose head pipeline failed. No label, no comment.
+    checks:
+      default: ignore
+      options: [ignore, hold-failed, require-passed]
+      description: >-
+        `hold-failed`: leave out an MR whose head pipeline failed.
+        `require-passed`: compose only heads whose pipeline succeeded, and
+        keep an MR whose newest commit is not green yet at the commit
+        composed last time, so a push never undeploys it. Held MRs get no
+        label and no comment.
+    pipeline-wait:
+      default: "120"
+      description: >-
+        Seconds to wait for the pipeline of the MR that requested this
+        reconcile (it is still running when the request arrives: the request
+        job is part of it). Only with `require-passed`.
     empty-queue:
       default: mirror
       options: [mirror, delete]
@@ -102,7 +114,8 @@ spec:
     COMPOSE_INCLUDE_FORKS: $[[ inputs.include-forks ]]
     COMPOSE_GENERATED_PATHS: $[[ inputs.generated-paths ]]
     COMPOSE_MERGE_DRIVERS: $[[ inputs.merge-drivers ]]
-    COMPOSE_HOLD_ON_FAILED_PIPELINE: $[[ inputs.hold-on-failed-pipeline ]]
+    COMPOSE_CHECKS: $[[ inputs.checks ]]
+    COMPOSE_PIPELINE_WAIT: $[[ inputs.pipeline-wait ]]
     COMPOSE_EMPTY_QUEUE: $[[ inputs.empty-queue ]]
     COMPOSE_CONFLICT_LABEL: $[[ inputs.conflict-label ]]
     COMPOSE_REPORT: $[[ inputs.report ]]

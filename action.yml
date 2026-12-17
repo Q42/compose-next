@@ -50,17 +50,21 @@ inputs:
       tool sees the merged package.json). Rules live in info/attributes, not
       the tree; a custom resolver is read from base before any PR merges.
     default: ""
-  hold-on-failed-checks:
+  checks:
     description: >-
-      Leave out a PR whose head has a conclusively failed check run or commit
-      status. Pending, cancelled, neutral and skipped do not count. Held PRs
-      get no label or comment.
-    default: "false"
+      What a PR's checks on its head commit mean for composing. `ignore`
+      (default): nothing. `hold-failed`: leave out a PR with a check run that
+      concluded `failure` or a status `failure`/`error`; pending has not said
+      anything. `require-passed`: compose only heads whose checks all passed,
+      and keep a PR whose newest commit is not green yet at the commit
+      composed last time (read from the branch's commit message), so a push
+      never undeploys it. Held PRs get no label and no comment.
+    default: ignore
   ignored-checks:
     description: >-
-      Comma-separated check names hold-on-failed-checks ignores. Put the name
-      of your own "included on <branch>" check here, or a PR that was once
-      skipped would be held forever.
+      Comma-separated check names `checks` ignores. Put the name of your own
+      "included on <branch>" check here, or a PR that was once skipped would
+      be held forever.
     default: ""
   empty-queue:
     description: >-
@@ -107,7 +111,7 @@ outputs:
     description: Comma-separated PR numbers that did not merge cleanly.
     value: ${{ steps.compose.outputs.skipped }}
   held:
-    description: Comma-separated PR numbers held back for failing checks.
+    description: Comma-separated PR numbers held back by `checks`.
     value: ${{ steps.compose.outputs.held }}
   mirrored:
     description: "`true` when composing failed and the branch was set to a mirror of base instead."
@@ -135,7 +139,7 @@ runs:
         COMPOSE_INCLUDE_FORKS: ${{ inputs.include-forks }}
         COMPOSE_GENERATED_PATHS: ${{ inputs.generated-paths }}
         COMPOSE_MERGE_DRIVERS: ${{ inputs.merge-drivers }}
-        COMPOSE_HOLD_ON_FAILED_CHECKS: ${{ inputs.hold-on-failed-checks }}
+        COMPOSE_CHECKS: ${{ inputs.checks }}
         COMPOSE_IGNORED_CHECKS: ${{ inputs.ignored-checks }}
         COMPOSE_EMPTY_QUEUE: ${{ inputs.empty-queue }}
         COMPOSE_DRY_RUN: ${{ inputs.dry-run }}
@@ -205,7 +209,8 @@ runs:
             (.skipped[]  | "- Skipped **#\(.number)** (`\(.sha[0:7])`) \(.title) — "
               + (if (.conflicts | length) == 0 then "does not merge cleanly"
                  else "conflicts on " + (.conflicts | map("`\(.path)` (with \(.with | join(", ")))") | join(", ")) end)),
-            (.held[]     | "- Held back **#\(.number)** (`\(.sha[0:7])`) \(.title) — failing checks: \(.checks | join(", "))")
+            (.included[] | select(.stale) | "  - at its previously composed commit; newest `\(.head[0:7])` has checks \(.head_state)" + (if (.checks | length) > 0 then ": " + (.checks | join(", ")) else "" end)),
+            (.held[]     | "- Held back **#\(.number)** (`\(.sha[0:7])`) \(.title) — checks \(.state)" + (if (.checks | length) > 0 then ": " + (.checks | join(", ")) else "" end))
           ' <<< "$RESULT"
           if [[ "$(jq -r '.mirrored' <<< "$RESULT")" == "true" ]]; then
             echo "- **Composing failed** — \`$BRANCH\` mirrors \`$BASE\`. See the log."

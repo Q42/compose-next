@@ -17,6 +17,12 @@ on:
     # Backstop for a missed webhook. Every event above already recomposes.
     - cron: '0 6 * * *'
   workflow_dispatch: {}
+  # With `checks: require-passed`, a PR's checks going green is itself a
+  # reason to recompose. Nothing above fires then; this does. It runs on
+  # every CI completion, which the tree comparison keeps cheap.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
 # One composer at a time, and never cancel: a cancelled run between the push
 # and the labelling leaves conflict labels a run behind.
@@ -56,6 +62,9 @@ jobs:
           labels: staging
           branch: staging
           base: main
+          # Compose only green commits; a PR whose newest commit is still
+          # being checked stays at the commit composed last time.
+          checks: require-passed
           ignored-checks: Included on staging
 
   # Fails when this PR is labelled but not on the branch, so the check on the

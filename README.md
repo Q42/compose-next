@@ -128,14 +128,19 @@ push to base would re-notify. Label and comment are checked and retried
 independently; an earlier version commented after labelling, and a failed
 comment then looked "already notified" forever.
 
-**Held is not skipped.** With `hold-on-failed-checks`, a PR whose own checks
-failed is left out with no label and no comment: the red check is already on
-the PR. Only a conclusive `failure` counts. Pending, cancelled, neutral and
-skipped have not said anything, and "not success" would drop a PR on every
-push and re-add it minutes later. Two individually green PRs that break each
-other are a semantic conflict this cannot catch: the composed build fails,
-the environment keeps the previous composition, and `git log` names the
-suspects.
+**Only green, with memory.** `checks: require-passed` composes a PR only
+when its head's checks passed. On its own that rule would undeploy a PR on
+every push and redeploy it minutes later, which is why the first
+implementations only held `failed`. The fix is memory: the composed commit's
+message records which commit each PR was composed at (`Composed: #12 <sha>`
+trailers), and a PR whose newest commit is not green yet stays at that
+commit. In the message, not the tree, so an empty queue is still
+byte-identical to base and nothing extra ever lands anywhere. Held PRs get no
+label and no comment: the check is already on the PR. Two individually green
+PRs that break each other are a semantic conflict this cannot catch; the
+composed build fails and `git log` names the suspects. On GitLab the composer
+also waits briefly for the MR that requested the reconcile, whose pipeline is
+necessarily still running when the request arrives.
 
 **Generated files are not conflicts.** A checked-in generated file is a
 function of every merged PR's sources; a merge can only pick one side, so
@@ -211,9 +216,10 @@ a gate, put them behind a GitHub Environment with required reviewers.
 green compose next to a quiet skip reads as "this PR is staged" when it is
 not. `this-pr-status` drives a separate job that fails when a labelled PR
 was left out: `included`, `skipped`, `held`, `missing` (the listing lagged
-behind a fresh label; re-run) or `compose-failed`. With
-`hold-on-failed-checks`, list that job's name in `ignored-checks`, or a PR
-once skipped stays held by its own red check.
+behind a fresh label; re-run) or `compose-failed`. With `checks`, list that
+job's name in `ignored-checks`, or a PR once skipped stays held by its own
+red check. With `require-passed`, add a `workflow_run` trigger for your CI
+workflow so checks going green recomposes (see the example).
 
 ## Inputs
 
@@ -226,8 +232,8 @@ once skipped stays held by its own red check.
 | `include-forks` | `false` | Compose fork PRs. |
 | `generated-paths` | | Paths whose conflicts resolve to base's copy. See caveat above. |
 | `merge-drivers` | | `<pattern> <driver>` per line. See merge drivers above. |
-| `hold-on-failed-checks` | `false` | Leave out PRs with a failed check or status. |
-| `ignored-checks` | | Check names to ignore for that. |
+| `checks` | `ignore` | `hold-failed`: leave out failed heads. `require-passed`: compose only green heads, keep a not-yet-green PR at its last composed commit. |
+| `ignored-checks` | | Check names `checks` ignores. |
 | `empty-queue` | `mirror` | `mirror` keeps a copy of base; `delete` removes the branch. |
 | `conflict-label` | `<first label>-conflict` | Applied to skipped PRs. Created on first use. |
 | `report` | `true` | Label and comment. |
@@ -256,9 +262,12 @@ once skipped stays held by its own red check.
   "skipped":  [{"number": 13, "sha": "…", "title": "…", "url": "…",
                 "conflicts": [{"path": "app.ts", "with": ["#12"]},
                               {"path": "go.mod", "with": ["main"]}]}],
-  "held":     [{"number": 14, "sha": "…", "title": "…", "url": "…", "checks": ["lint"]}]
+  "held":     [{"number": 14, "sha": "…", "title": "…", "url": "…", "state": "failed", "checks": ["lint"]}]
 }
 ```
+
+An included PR standing in at a previously composed commit carries
+`"stale": true, "head": "<newest sha>", "head_state": "pending"`.
 
 The step summary lists the same, one line per PR. The commit message
 records it permanently.
@@ -307,8 +316,7 @@ schedule tick too. "Run pipeline" still reaches them via a separate
 
 Differences from the GitHub flow, all in `SPEC.md`: the composed branch runs
 its own CI config (nothing is restored from base), there is no per-MR status
-check, and holding reads the head pipeline's status
-(`hold-on-failed-pipeline`).
+check, and `checks` reads the head pipeline's status.
 
 Locally, `COMPOSE_TOKEN=… CI_API_V4_URL=… CI_PROJECT_ID=… COMPOSE_DRY_RUN=true
 bash gitlab/compose.sh`. Tests: `bash gitlab/test/run.sh`.

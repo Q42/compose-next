@@ -49,7 +49,7 @@ pr() {
   git -C "$WORK" worktree add -q --detach "$tmp" "${PR_BASE:-origin/main}"
   (cd "$tmp" && eval "$cmds" && git add -A && git commit -qm "PR $n")
   sha=$(git -C "$tmp" rev-parse HEAD)
-  git -C "$tmp" push -q origin "HEAD:refs/pull/$n/head"
+  git -C "$tmp" push -q -f origin "HEAD:refs/pull/$n/head"
   git -C "$WORK" worktree remove --force "$tmp"
   list_pr "$n" "$sha" "$label" false
 }
@@ -324,17 +324,124 @@ test_fork_prs_are_excluded_by_default() {
   assert_eq "$(result '[.included[].number] | join(",")')" "1" "included when opted in"
 }
 
+# update_pr <number> <shell commands> — a new head on top of the PR's current one.
+update_pr() {
+  local n=$1 cmds=$2 sha tmp
+  tmp="$SANDBOX/pr-$n-update"
+  git -C "$WORK" fetch -q origin '+refs/pull/*:refs/pull/*'
+  git -C "$WORK" worktree add -q --detach "$tmp" "refs/pull/$n/head"
+  (cd "$tmp" && eval "$cmds" && git add -A && git commit -qm "PR $n update")
+  sha=$(git -C "$tmp" rev-parse HEAD)
+  git -C "$tmp" push -q origin "HEAD:refs/pull/$n/head"
+  git -C "$WORK" worktree remove --force "$tmp"
+  jq -c --argjson n "$n" --arg sha "$sha" 'map(if .number == $n then .headRefOid = $sha else . end)' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+}
+pr_sha() { jq -r --argjson n "$1" '.[] | select(.number == $n) | .headRefOid' "$PRS"; }
+checks_for() { # <sha> <json> — what the stub answers for that commit's check runs
+  mkdir -p "$SANDBOX/checks"
+  echo "$2" > "$SANDBOX/checks/$1.json"
+}
+PASSED='{"check_runs":[{"name":"ci","status":"completed","conclusion":"success"}]}'
+FAILED='{"check_runs":[{"name":"lint","status":"completed","conclusion":"failure"},{"name":"build","status":"completed","conclusion":"success"}]}'
+PENDING='{"check_runs":[{"name":"ci","status":"in_progress","conclusion":null}]}'
+
 test_failed_checks_hold_a_pr_back() {
   pr 1 compose 'echo one > one.txt'
-  echo '{"check_runs":[{"name":"lint","conclusion":"failure"},{"name":"build","conclusion":"success"}]}' > "$SANDBOX/checks.json"
-  compose GH_STUB_CHECKS="$SANDBOX/checks.json" COMPOSE_HOLD_ON_FAILED_CHECKS=true
+  checks_for "$(pr_sha 1)" "$FAILED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=hold-failed
   assert_eq "$(result '[.held[].number] | join(",")')" "1" held
+  assert_eq "$(result '.held[0].state')" failed "records the state"
   assert_eq "$(result '.held[0].checks | tojson')" '["lint"]' "names the check"
   assert_eq "$(result '.included | length')" 0
-  compose GH_STUB_CHECKS="$SANDBOX/checks.json" COMPOSE_HOLD_ON_FAILED_CHECKS=true COMPOSE_IGNORED_CHECKS=lint
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=hold-failed COMPOSE_IGNORED_CHECKS=lint
   assert_eq "$(result '[.included[].number] | join(",")')" "1" "ignored check does not hold"
-  compose GH_STUB_CHECKS="$SANDBOX/checks.json"
-  assert_eq "$(result '[.included[].number] | join(",")')" "1" "off by default"
+  checks_for "$(pr_sha 1)" "$PENDING"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=hold-failed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "pending does not hold under hold-failed"
+  checks_for "$(pr_sha 1)" "$FAILED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks"
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "ignore by default"
+  if compose COMPOSE_CHECKS=bogus; then echo "    accepted an unknown checks mode"; return 1; fi
+}
+
+test_require_passed_holds_without_a_previous_green_commit() {
+  pr 1 compose 'echo one > one.txt'
+  checks_for "$(pr_sha 1)" "$PENDING"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.held[].number] | join(",")')" "1" "pending holds"
+  assert_eq "$(result '.held[0].state')" pending
+  checks_for "$(pr_sha 1)" '{"check_runs":[]}'
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '.held[0].state')" unknown "no checks at all is unknown, holds"
+  checks_for "$(pr_sha 1)" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "passed composes"
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -qx "Composed: #1 $(pr_sha 1)" || { echo "    trailer missing"; return 1; }
+}
+
+test_require_passed_keeps_the_last_green_commit_while_a_newer_one_is_checked() {
+  pr 1 compose 'echo one > one.txt'
+  local a; a=$(pr_sha 1)
+  checks_for "$a" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  local first; first=$(tip)
+  update_pr 1 'echo two > one.txt'
+  local b; b=$(pr_sha 1)
+  checks_for "$b" "$PENDING"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "still included"
+  assert_eq "$(result '.included[0].sha')" "$a" "at the previously composed commit"
+  assert_eq "$(result '.included[0].stale')" true
+  assert_eq "$(result '.included[0].head')" "$b" "names the newest commit"
+  assert_eq "$(result '.included[0].head_state')" pending
+  assert_eq "$(tip)" "$first" "nothing to push: same tree as before"
+  # The newer commit goes green: composed, and the trailer moves with it.
+  checks_for "$b" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '.included[0].sha')" "$b"
+  assert_eq "$(composed one.txt)" two
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -qx "Composed: #1 $b" || { echo "    trailer not updated"; return 1; }
+  # Composed again unchanged: recorded as such, back to the commit it first appeared in.
+  local second; second=$(tip)
+  pr 2 compose 'echo three > three.txt'
+  checks_for "$(pr_sha 2)" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '.included[0].since')" "$second" "since points at the composition it first appeared in"
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -qx "Composed: #1 $b since $second" || { echo "    since trailer missing"; return 1; }
+  git -C "$ORIGIN" log -1 --format=%B compose | grep -q 'included (unchanged):' || { echo "    message section missing"; return 1; }
+}
+
+test_require_passed_keeps_a_recomposed_commit_whose_checks_rerun() {
+  pr 1 compose 'echo one > one.txt'
+  checks_for "$(pr_sha 1)" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  checks_for "$(pr_sha 1)" "$PENDING"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.included[].number] | join(",")')" "1" "same commit stays"
+  assert_eq "$(result '.included[0].stale // false')" false "not stale: it is the newest commit"
+}
+
+test_require_passed_holds_when_the_previous_commit_is_unreachable() {
+  pr 1 compose 'echo one > one.txt'
+  local a; a=$(pr_sha 1)
+  checks_for "$a" "$PASSED"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  # Force-push: the new head does not descend from the composed commit, and
+  # origin forgets the old one.
+  jq -c 'map(select(.number != 1))' "$PRS" > "$PRS.tmp" && mv "$PRS.tmp" "$PRS"
+  pr 1 compose 'echo rewritten > one.txt'
+  # …and so does the local clone (a fresh CI checkout would never have had
+  # it; git skips the transfer when the wanted object is already local).
+  git -C "$ORIGIN" reflog expire --expire=now --all 2>/dev/null || true
+  git -C "$ORIGIN" gc -q --prune=now
+  git -C "$WORK" update-ref -d refs/compose/1
+  git -C "$WORK" update-ref -d refs/pull/1/head
+  git -C "$WORK" reflog expire --expire=now --all 2>/dev/null || true
+  git -C "$WORK" gc -q --prune=now
+  checks_for "$(pr_sha 1)" "$PENDING"
+  compose GH_STUB_CHECKS_DIR="$SANDBOX/checks" COMPOSE_CHECKS=require-passed
+  assert_eq "$(result '[.held[].number] | join(",")')" "1" "held, not skipped"
+  assert_eq "$(result '.skipped | length')" 0
 }
 
 test_empty_queue_delete_mode() {

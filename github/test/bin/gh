@@ -58,7 +58,11 @@ case "${1:-} ${2:-}" in
     fi
     case "$method ${path%%\?*}" in
       "GET "*/check-runs)
-        if [[ -n ${GH_STUB_CHECKS:-} ]]; then cat "$GH_STUB_CHECKS"; else echo '{"check_runs":[]}'; fi
+        # GH_STUB_CHECKS_DIR/<sha>.json wins over GH_STUB_CHECKS.
+        sha=${path#*/commits/}; sha=${sha%%/*}
+        if [[ -n ${GH_STUB_CHECKS_DIR:-} && -f "$GH_STUB_CHECKS_DIR/$sha.json" ]]; then cat "$GH_STUB_CHECKS_DIR/$sha.json"
+        elif [[ -n ${GH_STUB_CHECKS:-} ]]; then cat "$GH_STUB_CHECKS"
+        else echo '{"check_runs":[]}'; fi
         ;;
       "GET "*/status) echo '{"statuses":[]}' ;;
       "GET "*/comments)

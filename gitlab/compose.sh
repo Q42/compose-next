@@ -33,7 +33,8 @@ source "$SCRIPT_DIR/lib.sh"
 : "${COMPOSE_INCLUDE_FORKS:=false}"
 : "${COMPOSE_GENERATED_PATHS:=}"
 : "${COMPOSE_MERGE_DRIVERS:=}"
-: "${COMPOSE_HOLD_ON_FAILED_PIPELINE:=false}"
+: "${COMPOSE_CHECKS:=ignore}"
+: "${COMPOSE_PIPELINE_WAIT:=120}"
 : "${COMPOSE_EMPTY_QUEUE:=mirror}"
 : "${COMPOSE_DRY_RUN:=false}"
 : "${COMPOSE_RESULT_FILE:=compose-result.json}"
@@ -41,6 +42,10 @@ source "$SCRIPT_DIR/lib.sh"
 BASE=$COMPOSE_BASE
 BRANCH=$COMPOSE_BRANCH
 RESULT_FILE=$(abspath "$COMPOSE_RESULT_FILE")
+case "$COMPOSE_CHECKS" in
+  ignore|hold-failed|require-passed) ;;
+  *) err "checks must be one of ignore, hold-failed, require-passed (got '$COMPOSE_CHECKS')"; exit 1 ;;
+esac
 
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
@@ -68,6 +73,20 @@ trap cleanup EXIT
 : > "$TMP/included.jsonl"
 : > "$TMP/skipped.jsonl"
 : > "$TMP/held.jsonl"
+
+# What the previous composition merged, from the tip's commit message
+# trailers (`Composed: !<n> <sha>[ since <commit>]`). The memory that lets
+# `checks: require-passed` keep an MR on the branch at its last green commit
+# while a newer one is still in the pipeline. In the message, not the tree,
+# so an empty queue is still byte-identical to base.
+: > "$TMP/previous"
+if [[ -n $tip ]]; then
+  git log -1 --format=%B "$tip" \
+    | sed -n -E 's/^Composed: !([0-9]+) ([0-9a-f]{40})( since ([0-9a-f]{40}))?$/\1 \2 \4/p' \
+    | awk -v tip="$tip" '{ print $1, $2, ($3 == "" ? tip : $3) }' > "$TMP/previous"
+fi
+previous_sha()   { awk -v n="$1" '$1 == n { print $2 }' "$TMP/previous"; }
+previous_since() { awk -v n="$1" '$1 == n { print $3 }' "$TMP/previous"; }
 
 # Paths whose conflicts are resolved to base's copy rather than skipping the
 # MR: the caller's declaration that the file is fully derived from sources in
@@ -187,20 +206,39 @@ queue=$(jq -c --argjson forks "$forks" '[.[] | select($forks or (.fork | not))]'
 log "queue: $(jq -r 'map("!\(.number)") | join(", ") | if . == "" then "empty" else . end' <<< "$queue")"
 
 # ---------------------------------------------------------------------------
-# Opt-in: hold back an MR whose head pipeline conclusively FAILED. Only
-# `failed` counts: running, pending, manual and canceled (auto_cancel on
-# every push) have not said anything. Matched on SHA: right after a push the
-# newest pipeline can belong to the previous commit. Unreadable is permissive.
-# A held MR gets no label and no comment: the red pipeline is already on it.
+# The head pipeline, read from the result the MR's own pipeline already
+# produced — nothing is built twice. check_state prints one of
+#   passed   pipeline status `success`
+#   failed   `failed`
+#   pending  anything else that exists (running, manual, canceled, …)
+#   unknown  no pipeline for the head SHA, or the API could not be read
+# Matched on SHA: right after a push the newest pipeline can belong to the
+# previous commit.
+#
+# `checks: hold-failed` holds back only `failed`; `require-passed` composes
+# only `passed` and keeps a not-yet-green MR at its previously composed
+# commit instead of undeploying it (see the merge loop).
+#
+# A reconcile requested from an MR pipeline arrives while that pipeline is
+# still `running`: the request job is part of it. So when the MR named in
+# COMPOSE_RECONCILE_REASON is still pending, wait a little for it to finish
+# rather than composing its previous commit and leaving the new one for the
+# schedule. Held MRs get no label and no comment: the pipeline is on the MR.
 # ---------------------------------------------------------------------------
-head_pipeline_status() { # <iid> <sha>
-  local pipelines
+check_state() { # <iid> <sha>
+  local pipelines status
   if ! pipelines=$(api_all "merge_requests/$1/pipelines" < /dev/null 2>/dev/null); then
-    log "!$1: pipeline status unavailable; including"
-    echo ""
+    echo unknown
     return 0
   fi
-  jq -r --arg sha "$2" '[.[] | select(.sha == $sha)][0].status // ""' <<< "$pipelines"
+  status=$(jq -r --arg sha "$2" '[.[] | select(.sha == $sha)][0].status // ""' <<< "$pipelines")
+  case "$status" in
+    success) echo passed ;;
+    failed) echo failed ;;
+    "") echo unknown ;;
+    *) echo pending ;;
+  esac
+  echo "$status"
 }
 
 # ---------------------------------------------------------------------------
@@ -314,20 +352,62 @@ conflict_details() {
 while IFS= read -r -u 3 item; do
   n=$(jq -r '.number' <<< "$item")
   sha=$(jq -r '.sha' <<< "$item")
+  stale=false
+  head_state=""
+  status=""
 
-  if [[ $COMPOSE_HOLD_ON_FAILED_PIPELINE == "true" ]]; then
-    status=$(head_pipeline_status "$n" "$sha")
-    if [[ $status == "failed" ]]; then
-      log "!$n: pipeline $status; holding it back"
-      jq -c --arg status "$status" '{number, sha, title, url, status: $status}' <<< "$item" >> "$TMP/held.jsonl"
-      continue
+  if [[ $COMPOSE_CHECKS != "ignore" ]]; then
+    state_out=$(check_state "$n" "$sha")
+    state=$(head -n 1 <<< "$state_out")
+    status=$(tail -n +2 <<< "$state_out")
+    if [[ $state == "pending" && "${COMPOSE_RECONCILE_REASON:-}" == "!$n" ]]; then
+      waited=0
+      while [[ $state == "pending" ]] && (( waited < COMPOSE_PIPELINE_WAIT )); do
+        sleep 5
+        waited=$((waited + 5))
+        state_out=$(check_state "$n" "$sha")
+        state=$(head -n 1 <<< "$state_out")
+        status=$(tail -n +2 <<< "$state_out")
+      done
+      log "!$n: requested this reconcile; waited ${waited}s for its pipeline (${status:-none})"
+    fi
+    hold=false
+    case "$COMPOSE_CHECKS" in
+      hold-failed)    [[ $state == "failed" ]] && hold=true ;;
+      require-passed) [[ $state != "passed" ]] && hold=true ;;
+    esac
+    if [[ $hold == true ]]; then
+      prev=$(previous_sha "$n")
+      if [[ $COMPOSE_CHECKS == "require-passed" && "$prev" == "$sha" ]]; then
+        log "!$n: pipeline $state on ${sha:0:7}, but it was composed last time; keeping it"
+      elif [[ $COMPOSE_CHECKS == "require-passed" && -n $prev ]]; then
+        log "!$n: pipeline $state on ${sha:0:7}; composing ${prev:0:7} (previously composed) instead"
+        stale=true
+        head_state=$state
+        head_sha=$sha
+        sha=$prev
+      else
+        log "!$n: pipeline $state on ${sha:0:7}; holding it back"
+        jq -c --arg state "$state" --arg status "$status" \
+          '{number, sha, title, url, state: $state, status: $status}' <<< "$item" >> "$TMP/held.jsonl"
+        continue
+      fi
     fi
   fi
 
   # GitLab exposes every MR's head under refs/merge-requests/<iid>/head in
   # the target project, forks included. Forced: the local ref survives
-  # between runs and the MR may have been rebased since.
-  if ! retry 2 git fetch -q origin "+refs/merge-requests/$n/head:refs/compose/$n" < /dev/null; then
+  # between runs and the MR may have been rebased since. A previously
+  # composed commit is fetched by SHA; if it is no longer reachable after a
+  # force-push the MR is held rather than skipped.
+  if [[ $stale == true ]]; then
+    if ! retry 2 git fetch -q origin "+$sha:refs/compose/$n" < /dev/null; then
+      log "!$n: previously composed ${sha:0:7} is no longer fetchable; holding it back"
+      jq -c --arg state "$head_state" --arg status "$status" \
+        '{number, sha, title, url, state: $state, status: $status}' <<< "$item" >> "$TMP/held.jsonl"
+      continue
+    fi
+  elif ! retry 2 git fetch -q origin "+refs/merge-requests/$n/head:refs/compose/$n" < /dev/null; then
     log "!$n: cannot fetch refs/merge-requests/$n/head; skipping"
     jq -c '{number, sha, title, url, conflicts: []}' <<< "$item" >> "$TMP/skipped.jsonl"
     continue
@@ -341,7 +421,16 @@ while IFS= read -r -u 3 item; do
     base=$(git merge-base "$base_sha" "$head" 2>/dev/null || echo "$base_sha")
     git diff --name-only "$base" "$head" > "$TMP/files-$n"
     included_numbers+=("$n")
-    jq -c --arg sha "$head" '{number, sha: $sha, title, url}' <<< "$item" >> "$TMP/included.jsonl"
+    since=""
+    if [[ "$(previous_sha "$n")" == "$head" ]]; then
+      since=$(previous_since "$n")
+    fi
+    jq -c --arg sha "$head" --arg since "$since" --argjson stale "$stale" \
+      --arg head_sha "${head_sha:-}" --arg head_state "$head_state" --arg status "$status" \
+      '{number, sha: $sha, title, url}
+       + (if $since != "" then {since: $since} else {} end)
+       + (if $stale then {stale: true, head: $head_sha, head_state: $head_state, status: $status} else {} end)' \
+      <<< "$item" >> "$TMP/included.jsonl"
     log "!$n: merged ($(wc -l < "$TMP/files-$n" | tr -d ' ') files)"
   else
     conflicts=$(conflict_details)
@@ -366,21 +455,34 @@ commit_message() {
   fi
   echo
   echo "base: $BASE@$base_sha"
-  if [[ -s "$TMP/included.jsonl" ]]; then
-    echo "included:"
-    jq -r '"  - !\(.number) \(.title) (\(.sha[0:7]))"' "$TMP/included.jsonl"
+  if jq -e 'select((.since // "") == "" and (.stale | not))' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (new or updated):"
+    jq -r 'select((.since // "") == "" and (.stale | not)) | "  - !\(.number) \(.title) (\(.sha[0:7]))"' "$TMP/included.jsonl"
+  fi
+  if jq -e 'select((.since // "") != "" and (.stale | not))' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (unchanged):"
+    jq -r 'select((.since // "") != "" and (.stale | not)) | "  - !\(.number) \(.title) (\(.sha[0:7])) — since \(.since[0:7])"' "$TMP/included.jsonl"
+  fi
+  if jq -e 'select(.stale)' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (previously composed commit; newest not green yet):"
+    jq -r 'select(.stale) | "  - !\(.number) \(.title) (\(.sha[0:7])) — newest \(.head[0:7]) pipeline \(.status // .head_state)"' "$TMP/included.jsonl"
   fi
   if [[ -s "$TMP/skipped.jsonl" ]]; then
     echo "skipped (does not merge cleanly):"
     jq -r '"  - !\(.number) \(.title) (\(.sha[0:7])) — " + (if (.conflicts | length) == 0 then "does not merge cleanly" else "conflicts on " + (.conflicts | map("\(.path) (with \(.with | join(", ")))") | join(", ")) end)' "$TMP/skipped.jsonl"
   fi
   if [[ -s "$TMP/held.jsonl" ]]; then
-    echo "held back (own pipeline failed):"
-    jq -r '"  - !\(.number) \(.title) (\(.sha[0:7])) — pipeline \(.status)"' "$TMP/held.jsonl"
+    echo "held back (pipeline not passed):"
+    jq -r '"  - !\(.number) \(.title) (\(.sha[0:7])) — pipeline \(if .status == "" then .state else .status end)"' "$TMP/held.jsonl"
   fi
   if [[ -n ${CI_PIPELINE_ID:-} ]]; then
     echo
     echo "recomputed by pipeline ${CI_PIPELINE_ID} (${CI_PIPELINE_SOURCE:-unknown source})"
+  fi
+  # Machine-readable trailers: what the next run reads back as "previous".
+  if [[ -s "$TMP/included.jsonl" ]]; then
+    echo
+    jq -r '"Composed: !\(.number) \(.sha)" + (if (.since // "") != "" then " since \(.since)" else "" end)' "$TMP/included.jsonl"
   fi
 }
 

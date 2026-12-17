@@ -40,7 +40,7 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 : "${COMPOSE_INCLUDE_FORKS:=false}"
 : "${COMPOSE_GENERATED_PATHS:=}"
 : "${COMPOSE_MERGE_DRIVERS:=}"
-: "${COMPOSE_HOLD_ON_FAILED_CHECKS:=false}"
+: "${COMPOSE_CHECKS:=ignore}"
 : "${COMPOSE_IGNORED_CHECKS:=}"
 : "${COMPOSE_EMPTY_QUEUE:=mirror}"
 : "${COMPOSE_DRY_RUN:=false}"
@@ -48,6 +48,10 @@ REPO="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be set}"
 BASE=$COMPOSE_BASE
 BRANCH=$COMPOSE_BRANCH
 RESULT_FILE=$(abspath "$COMPOSE_RESULT_FILE")
+case "$COMPOSE_CHECKS" in
+  ignore|hold-failed|require-passed) ;;
+  *) err "checks must be one of ignore, hold-failed, require-passed (got '$COMPOSE_CHECKS')"; exit 1 ;;
+esac
 
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
@@ -75,6 +79,21 @@ trap cleanup EXIT
 : > "$TMP/included.jsonl"
 : > "$TMP/skipped.jsonl"
 : > "$TMP/held.jsonl"
+
+# What the previous composition merged, from the tip's commit message
+# trailers (`Composed: #<n> <sha>[ since <commit>]`). This is the memory that
+# lets `checks: require-passed` keep a PR on the branch at its last green
+# commit while a newer one is still being checked, instead of undeploying
+# it on every push. Kept in the message, not the tree, so an empty queue is
+# still byte-identical to base and nothing extra ever lands anywhere.
+: > "$TMP/previous"
+if [[ -n $tip ]]; then
+  git log -1 --format=%B "$tip" \
+    | sed -n -E 's/^Composed: #([0-9]+) ([0-9a-f]{40})( since ([0-9a-f]{40}))?$/\1 \2 \4/p' \
+    | awk -v tip="$tip" '{ print $1, $2, ($3 == "" ? tip : $3) }' > "$TMP/previous"
+fi
+previous_sha()   { awk -v n="$1" '$1 == n { print $2 }' "$TMP/previous"; }
+previous_since() { awk -v n="$1" '$1 == n { print $3 }' "$TMP/previous"; }
 
 # Paths whose conflicts are resolved to base's copy rather than skipping the
 # PR. .github/workflows is always on the list: it is replaced wholesale below
@@ -207,36 +226,42 @@ queue=$(jq -c --argjson forks "$forks" \
 log "queue: $(jq -r 'map("#\(.number)") | join(", ") | if . == "" then "empty" else . end' <<< "$queue")"
 
 # ---------------------------------------------------------------------------
-# Opt-in: hold back a PR whose head has a conclusively FAILED check. Reads the
-# results its own checks already produced — nothing is built twice. Only
-# `failure` counts: pending, queued, neutral, cancelled and skipped have not
-# said anything, and treating "not success" as broken would drop a PR on
-# every push and re-add it minutes later. Unreadable is permissive. A held PR
-# gets no label and no comment: the red check is already on the PR.
+# Checks on the head commit, read from results the PR's own checks already
+# produced — nothing is built twice. check_state prints one of
+#   passed   every check run and commit status succeeded (neutral/skipped ok)
+#   failed   a check run concluded `failure`, or a status is failure/error
+#   pending  something has not concluded yet, or concluded cancelled/stale/…
+#   unknown  no checks at all, or the API could not be read
+# followed by the names of the checks that are not passed, one per line.
+#
+# `checks: hold-failed` holds back only `failed`: pending has not said
+# anything, and treating "not success" as broken would drop a PR on every
+# push and re-add it minutes later. `checks: require-passed` composes only
+# `passed`, and avoids that flapping differently: a PR whose newest commit
+# is not green yet stays on the branch at the commit composed last time.
+# Held PRs get no label and no comment: the check is already on the PR.
 # ---------------------------------------------------------------------------
-failing_checks() {
-  local sha=$1 names
-  names=$( {
-    gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
-      --jq '.check_runs[] | select(.conclusion == "failure") | .name' < /dev/null 2>/dev/null || true
-    gh api "repos/$REPO/commits/$sha/status" \
-      --jq '.statuses[] | select(.state == "failure" or .state == "error") | .context' < /dev/null 2>/dev/null || true
-  } | sort -u)
-  local n ignored
-  while IFS= read -r n; do
-    [[ -n $n ]] || continue
-    ignored=false
-    while IFS= read -r ig; do
-      ig="${ig#"${ig%%[![:space:]]*}"}"
-      ig="${ig%"${ig##*[![:space:]]}"}"
-      if [[ -n $ig && "$n" == "$ig" ]]; then
-        ignored=true
-      fi
-    done <<< "${COMPOSE_IGNORED_CHECKS//,/$'\n'}"
-    if [[ $ignored == false ]]; then
-      echo "$n"
-    fi
-  done <<< "$names"
+check_state() {
+  local sha=$1 runs statuses ignored
+  ignored=$(jq -cn --arg s "$COMPOSE_IGNORED_CHECKS" \
+    '$s | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(. != ""))')
+  runs=$(gh api "repos/$REPO/commits/$sha/check-runs?per_page=100" \
+    --jq '[.check_runs[] | {name, status, conclusion}]' < /dev/null 2>/dev/null || echo null)
+  statuses=$(gh api "repos/$REPO/commits/$sha/status" \
+    --jq '[.statuses[] | {name: .context, status: "completed",
+           conclusion: (if .state == "success" then "success" elif .state == "pending" then null else "failure" end)}]' \
+    < /dev/null 2>/dev/null || echo null)
+  jq -rn --argjson runs "$runs" --argjson statuses "$statuses" --argjson ignored "$ignored" '
+    def ok: .conclusion == "success" or .conclusion == "neutral" or .conclusion == "skipped";
+    if $runs == null and $statuses == null then "unknown"
+    else
+      ((($runs // []) + ($statuses // [])) | map(select(.name as $n | $ignored | index($n) | not))) as $all
+      | (if any($all[]; .conclusion == "failure") then "failed"
+         elif ($all | length) == 0 then "unknown"
+         elif all($all[]; .status == "completed" and ok) then "passed"
+         else "pending" end),
+        ($all[] | select(ok | not) | .name)
+    end'
 }
 
 # ---------------------------------------------------------------------------
@@ -359,21 +384,53 @@ conflict_details() {
 while IFS= read -r -u 3 item; do
   n=$(jq -r '.number' <<< "$item")
   sha=$(jq -r '.headRefOid' <<< "$item")
+  stale=false
+  head_state=""
+  checks='[]'
 
-  if [[ $COMPOSE_HOLD_ON_FAILED_CHECKS == "true" ]]; then
-    checks=$(failing_checks "$sha")
-    if [[ -n $checks ]]; then
-      log "#$n: failing checks ($(paste -sd, - <<< "$checks")); holding it back"
-      jq -c --argjson checks "$(jq -R . <<< "$checks" | jq -sc .)" \
-        '{number, sha: .headRefOid, title, url, checks: $checks}' <<< "$item" >> "$TMP/held.jsonl"
-      continue
+  if [[ $COMPOSE_CHECKS != "ignore" ]]; then
+    state_out=$(check_state "$sha")
+    state=$(head -n 1 <<< "$state_out")
+    checks=$(tail -n +2 <<< "$state_out" | jq -R . | jq -sc 'map(select(. != ""))')
+    hold=false
+    case "$COMPOSE_CHECKS" in
+      hold-failed)    [[ $state == "failed" ]] && hold=true ;;
+      require-passed) [[ $state != "passed" ]] && hold=true ;;
+    esac
+    if [[ $hold == true ]]; then
+      prev=$(previous_sha "$n")
+      if [[ $COMPOSE_CHECKS == "require-passed" && "$prev" == "$sha" ]]; then
+        # The same commit composed last time; its checks were re-run or are
+        # being re-run. Keeping it is the no-flapping rule applied to itself.
+        log "#$n: checks $state on ${sha:0:7}, but it was composed last time; keeping it"
+      elif [[ $COMPOSE_CHECKS == "require-passed" && -n $prev ]]; then
+        log "#$n: checks $state on ${sha:0:7}; composing ${prev:0:7} (previously composed) instead"
+        stale=true
+        head_state=$state
+        head_sha=$sha
+        sha=$prev
+      else
+        log "#$n: checks $state on ${sha:0:7}; holding it back"
+        jq -c --arg state "$state" --argjson checks "$checks" \
+          '{number, sha: .headRefOid, title, url, state: $state, checks: $checks}' <<< "$item" >> "$TMP/held.jsonl"
+        continue
+      fi
     fi
   fi
 
   # GitHub exposes every PR's head under refs/pull/<n>/head in the base
   # repository, forks included. Forced: the local ref survives between runs
-  # on a reused checkout and the PR may have been rebased since.
-  if ! retry 2 git fetch -q origin "+refs/pull/$n/head:refs/compose/$n" < /dev/null; then
+  # on a reused checkout and the PR may have been rebased since. A previously
+  # composed commit is fetched by SHA; if the PR was force-pushed since it
+  # may no longer be reachable, which holds the PR rather than skipping it.
+  if [[ $stale == true ]]; then
+    if ! retry 2 git fetch -q origin "+$sha:refs/compose/$n" < /dev/null; then
+      log "#$n: previously composed ${sha:0:7} is no longer fetchable; holding it back"
+      jq -c --arg state "$head_state" --argjson checks "$checks" \
+        '{number, sha: .headRefOid, title, url, state: $state, checks: $checks}' <<< "$item" >> "$TMP/held.jsonl"
+      continue
+    fi
+  elif ! retry 2 git fetch -q origin "+refs/pull/$n/head:refs/compose/$n" < /dev/null; then
     log "#$n: cannot fetch refs/pull/$n/head; skipping"
     jq -c '{number, sha: .headRefOid, title, url, conflicts: []}' <<< "$item" >> "$TMP/skipped.jsonl"
     continue
@@ -389,7 +446,16 @@ while IFS= read -r -u 3 item; do
     base=$(git merge-base "$base_sha" "$head" 2>/dev/null || echo "$base_sha")
     git diff --name-only "$base" "$head" > "$TMP/files-$n"
     included_numbers+=("$n")
-    jq -c --arg sha "$head" '{number, sha: $sha, title, url}' <<< "$item" >> "$TMP/included.jsonl"
+    since=""
+    if [[ "$(previous_sha "$n")" == "$head" ]]; then
+      since=$(previous_since "$n")
+    fi
+    jq -c --arg sha "$head" --arg since "$since" --argjson stale "$stale" \
+      --arg head_sha "${head_sha:-}" --arg head_state "$head_state" --argjson checks "$checks" \
+      '{number, sha: $sha, title, url}
+       + (if $since != "" then {since: $since} else {} end)
+       + (if $stale then {stale: true, head: $head_sha, head_state: $head_state, checks: $checks} else {} end)' \
+      <<< "$item" >> "$TMP/included.jsonl"
     log "#$n: merged ($(wc -l < "$TMP/files-$n" | tr -d ' ') files)"
   else
     conflicts=$(conflict_details)
@@ -419,21 +485,34 @@ commit_message() {
   fi
   echo
   echo "base: $BASE@$base_sha"
-  if [[ -s "$TMP/included.jsonl" ]]; then
-    echo "included:"
-    jq -r '"  - #\(.number) \(.title) (\(.sha[0:7]))"' "$TMP/included.jsonl"
+  if jq -e 'select((.since // "") == "" and (.stale | not))' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (new or updated):"
+    jq -r 'select((.since // "") == "" and (.stale | not)) | "  - #\(.number) \(.title) (\(.sha[0:7]))"' "$TMP/included.jsonl"
+  fi
+  if jq -e 'select((.since // "") != "" and (.stale | not))' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (unchanged):"
+    jq -r 'select((.since // "") != "" and (.stale | not)) | "  - #\(.number) \(.title) (\(.sha[0:7])) — since \(.since[0:7])"' "$TMP/included.jsonl"
+  fi
+  if jq -e 'select(.stale)' "$TMP/included.jsonl" >/dev/null 2>&1; then
+    echo "included (previously composed commit; newest not green yet):"
+    jq -r 'select(.stale) | "  - #\(.number) \(.title) (\(.sha[0:7])) — newest \(.head[0:7]) has checks \(.head_state)" + (if (.checks | length) > 0 then ": " + (.checks | join(", ")) else "" end)' "$TMP/included.jsonl"
   fi
   if [[ -s "$TMP/skipped.jsonl" ]]; then
     echo "skipped (does not merge cleanly):"
     jq -r '"  - #\(.number) \(.title) (\(.sha[0:7])) — " + (if (.conflicts | length) == 0 then "does not merge cleanly" else "conflicts on " + (.conflicts | map("\(.path) (with \(.with | join(", ")))") | join(", ")) end)' "$TMP/skipped.jsonl"
   fi
   if [[ -s "$TMP/held.jsonl" ]]; then
-    echo "held back (failing checks):"
-    jq -r '"  - #\(.number) \(.title) (\(.sha[0:7])) — \(.checks | join(", "))"' "$TMP/held.jsonl"
+    echo "held back (checks not passed):"
+    jq -r '"  - #\(.number) \(.title) (\(.sha[0:7])) — checks \(.state)" + (if (.checks | length) > 0 then ": " + (.checks | join(", ")) else "" end)' "$TMP/held.jsonl"
   fi
   if [[ -n ${GITHUB_RUN_ID:-} ]]; then
     echo
     echo "recomputed by run ${GITHUB_RUN_ID} (${GITHUB_EVENT_NAME:-unknown event})"
+  fi
+  # Machine-readable trailers: what the next run reads back as "previous".
+  if [[ -s "$TMP/included.jsonl" ]]; then
+    echo
+    jq -r '"Composed: #\(.number) \(.sha)" + (if (.since // "") != "" then " since \(.since)" else "" end)' "$TMP/included.jsonl"
   fi
 }
 

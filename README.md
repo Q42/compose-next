@@ -337,10 +337,36 @@ it is current). `src/core` is the merge loop, drivers and trailers;
 `src/github` and `src/gitlab` are each forge's listing, check state, labels,
 comments and entrypoint.
 
+## Landing
+
+Once the composition has proven itself, land it: `Q42/compose-next/land@v1`
+(GitHub) or the `land` component (GitLab) push one commit onto base whose
+parents are base's tip and every included PR head, with the freshly composed
+tree. Every PR head becomes an ancestor of base, so the forge closes the PRs
+as merged. No squash, no rewritten history; `git log --first-parent main`
+shows one commit per landing. Nothing is restored from base here: a landing
+is a real merge, so a PR's workflow changes land with it (which means
+`GITHUB_TOKEN` cannot push it; use a token with `workflows`).
+
+Gates, all read from results that already exist:
+
+- `require-proven` (default on): the fresh composition must be what the
+  composed branch holds right now, same base commit and same PR heads, read
+  from the branch tip's `base:` line and `Composed:` trailers. Otherwise what
+  lands is not what was tested.
+- `require-approved`: every landing PR has an approving review and no
+  request for changes (GitHub), or is approved per the project rules (GitLab).
+- `checks`, default `require-passed`: a head that is not green excludes its
+  PR. Landing never falls back to an older commit the way composing does.
+
+Make it a button. [`examples/land.yml`](examples/land.yml) is a
+`workflow_dispatch` workflow with a dry-run tick box that defaults to on, so
+the first press reports what would land. On GitLab the component adds a
+`when: manual` job to the default branch's pipeline, dry run by default.
+Outputs: `landed`, `sha`, `included`, `reason`, `result`.
+
 ## Not included
 
-- Landing: fast-forward base to the composed tip once it has proven itself,
-  closing every included PR as merged. Separate action, next.
 - Cargo, Go module and other lockfile resolvers. `custom:` covers them.
 
 ## License

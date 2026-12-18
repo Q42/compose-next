@@ -29,4 +29,4 @@ jobs:
       # build itself still has to succeed.
       - name: dist is up to date
         if: github.actor != 'dependabot[bot]'
-        run: git diff --exit-code -- dist
+        run: git diff --exit-code -- dist land/dist

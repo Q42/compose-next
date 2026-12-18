@@ -101,6 +101,12 @@ export async function checkState(o: GitLabForgeOptions, c: Candidate): Promise<C
   return cs;
 }
 
+/** Approved per the project's approval rules. */
+export async function approved(o: GitLabForgeOptions, n: number): Promise<boolean> {
+  const { data } = await api<{ approved?: boolean }>(o, 'GET', `merge_requests/${n}/approvals`);
+  return data.approved === true;
+}
+
 export function reportApi(o: GitLabForgeOptions): ReportApi {
   return {
     async hasLabel(n, label) {

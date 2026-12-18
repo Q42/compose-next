@@ -9,10 +9,10 @@
     "node": ">=24"
   },
   "scripts": {
-    "build": "esbuild src/github/main.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/github/index.js && esbuild src/gitlab/main.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/gitlab/index.js",
+    "build": "esbuild src/github/main.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/github/index.js && esbuild src/gitlab/main.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/gitlab/index.js && esbuild src/github/land.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=land/dist/github/index.js && esbuild src/gitlab/land.ts --bundle --platform=node --target=node24 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=land/dist/gitlab/index.js",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- dist"
+    "check": "npm run typecheck && npm test && npm run build && git diff --exit-code -- dist land/dist"
   },
   "dependencies": {
     "@actions/core": "^3.0.1",

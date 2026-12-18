@@ -1,0 +1,98 @@
+# compose-next — land. A manual job (the button) on the default branch that
+# lands the composed branch onto it: one commit whose parents are the default
+# branch and every included MR head, so GitLab closes the MRs as merged.
+#
+#   include:
+#     - component: $CI_SERVER_FQDN/q42/compose-next/land@<version>
+#       inputs:
+#         labels: compute-next,security
+#         branch: compute-next
+#
+# Dry run by default: the first press reports what would land; set
+# `dry-run: "false"` on the component, or run the job with COMPOSE_DRY_RUN=false,
+# to land for real. Needs the same protected COMPOSE_TOKEN as the compose
+# component, and that token's identity must be allowed to push to the default
+# branch.
+
+spec:
+  inputs:
+    labels:
+      default: compose
+    branch:
+      default: compose
+    base:
+      default: $CI_DEFAULT_BRANCH
+    token-variable:
+      default: COMPOSE_TOKEN
+    stage:
+      default: deploy
+    image:
+      default: node:24-alpine
+    source:
+      default: https://gitlab.com/q42/compose-next.git
+    version:
+      default: main
+    include-forks:
+      default: "false"
+    generated-paths:
+      default: ""
+    merge-drivers:
+      default: ""
+    checks:
+      default: require-passed
+      options: [ignore, hold-failed, require-passed]
+    require-proven:
+      default: "true"
+    require-approved:
+      default: "false"
+    dry-run:
+      default: "true"
+    git-user-name:
+      default: compose-next
+    git-user-email:
+      default: compose-next@users.noreply.gitlab.com
+---
+"land $[[ inputs.branch ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  when: manual
+  interruptible: false
+  resource_group: compose-$[[ inputs.branch ]]
+  variables:
+    GIT_DEPTH: "0"
+    COMPOSE_LABELS: $[[ inputs.labels ]]
+    COMPOSE_BRANCH: $[[ inputs.branch ]]
+    COMPOSE_BASE: $[[ inputs.base ]]
+    COMPOSE_TOKEN_VARIABLE: $[[ inputs.token-variable ]]
+    COMPOSE_INCLUDE_FORKS: $[[ inputs.include-forks ]]
+    COMPOSE_GENERATED_PATHS: $[[ inputs.generated-paths ]]
+    COMPOSE_MERGE_DRIVERS: $[[ inputs.merge-drivers ]]
+    COMPOSE_CHECKS: $[[ inputs.checks ]]
+    COMPOSE_REQUIRE_PROVEN: $[[ inputs.require-proven ]]
+    COMPOSE_REQUIRE_APPROVED: $[[ inputs.require-approved ]]
+    COMPOSE_DRY_RUN: $[[ inputs.dry-run ]]
+    GIT_AUTHOR_NAME: $[[ inputs.git-user-name ]]
+    GIT_AUTHOR_EMAIL: $[[ inputs.git-user-email ]]
+    GIT_COMMITTER_NAME: $[[ inputs.git-user-name ]]
+    GIT_COMMITTER_EMAIL: $[[ inputs.git-user-email ]]
+  before_script:
+    - command -v apk >/dev/null && apk add --no-cache bash git >/dev/null || true
+    - rm -rf /tmp/compose-next && git clone -q --depth 1 --branch "$[[ inputs.version ]]" "$[[ inputs.source ]]" /tmp/compose-next
+  script:
+    - |
+      eval "export COMPOSE_TOKEN=\${$COMPOSE_TOKEN_VARIABLE:-}"
+      export COMPOSE_PUSH_URL="https://oauth2:${COMPOSE_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git"
+      node /tmp/compose-next/land/dist/gitlab/index.js
+  artifacts:
+    when: always
+    paths: [land-result.json]
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "push"
+      when: manual
+      allow_failure: true
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true

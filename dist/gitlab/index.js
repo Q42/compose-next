@@ -373,7 +373,7 @@ async function composeIn(o, c) {
         const prev = previous.get(n);
         if (o.checks === "require-passed" && prev?.sha === sha) {
           log2(`${prefix}${n}: checks ${cs.state} on ${short2(sha)}, but it was composed last time; keeping it`);
-        } else if (o.checks === "require-passed" && prev) {
+        } else if (o.checks === "require-passed" && prev && o.allowStale !== false) {
           log2(`${prefix}${n}: checks ${cs.state} on ${short2(sha)}; composing ${short2(prev.sha)} (previously composed) instead`);
           stale = { head: sha, state: cs };
           sha = prev.sha;

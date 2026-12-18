@@ -52,6 +52,11 @@ export interface ComposeOptions {
   rerootWhenRestoredPathsChange: boolean;
   /** "run 123 (push)" / "pipeline 456 (schedule)", for the commit message. */
   run?: string;
+  /**
+   * Under `require-passed`, keep a PR at its previously composed commit while
+   * a newer head is not green (default). Landing sets false: only heads land.
+   */
+  allowStale?: boolean;
   forge: Forge;
   log: Logger;
 }
@@ -192,7 +197,7 @@ async function composeIn(o: ComposeOptions, c: Ctx): Promise<ComposeResult> {
           // Composed last time at this very commit; its checks are being
           // re-run. Keeping it is the no-flapping rule applied to itself.
           log(`${prefix}${n}: checks ${cs.state} on ${short(sha)}, but it was composed last time; keeping it`);
-        } else if (o.checks === 'require-passed' && prev) {
+        } else if (o.checks === 'require-passed' && prev && o.allowStale !== false) {
           log(`${prefix}${n}: checks ${cs.state} on ${short(sha)}; composing ${short(prev.sha)} (previously composed) instead`);
           stale = { head: sha, state: cs };
           sha = prev.sha;

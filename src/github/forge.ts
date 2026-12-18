@@ -82,6 +82,21 @@ export async function checkState(o: GitHubForgeOptions, c: Candidate): Promise<C
   return stateFromChecks(runs, statuses, o.ignoredChecks);
 }
 
+/**
+ * Approved: at least one APPROVED review and no CHANGES_REQUESTED, counting
+ * only each reviewer's latest review (a later approval supersedes an earlier
+ * request for changes, and vice versa).
+ */
+export async function approved(o: GitHubForgeOptions, n: number): Promise<boolean> {
+  const reviews = await o.octokit.paginate(o.octokit.rest.pulls.listReviews, { owner: o.owner, repo: o.repo, pull_number: n, per_page: 100 });
+  const latest = new Map<string, string>();
+  for (const r of reviews) {
+    if (r.state === 'APPROVED' || r.state === 'CHANGES_REQUESTED') latest.set(r.user?.login ?? String(r.id), r.state);
+  }
+  const states = [...latest.values()];
+  return states.includes('APPROVED') && !states.includes('CHANGES_REQUESTED');
+}
+
 export function reportApi(o: GitHubForgeOptions): ReportApi {
   const base = { owner: o.owner, repo: o.repo };
   return {

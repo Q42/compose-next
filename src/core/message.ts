@@ -25,6 +25,12 @@ export function parsePrevious(body: string, prefix: '#' | '!', tip: string): Map
   return out;
 }
 
+/** The `base: <branch>@<sha>` line of a composed commit's message. */
+export function parseBaseSha(body: string): string {
+  const m = /^base: \S+@([0-9a-f]{40})$/m.exec(body);
+  return m?.[1] ?? '';
+}
+
 export interface MessageInput {
   prefix: '#' | '!';
   base: string;

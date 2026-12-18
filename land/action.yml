@@ -1,0 +1,73 @@
+name: Compose next — land
+description: >-
+  Land the composed branch onto base: one commit whose parents are base and
+  every included PR head, so the PRs close as merged. Gated on the composition
+  being what the branch currently holds.
+author: Q42
+branding:
+  icon: git-pull-request
+  color: purple
+
+inputs:
+  labels:
+    description: Same as for the compose action.
+    default: compose
+  branch:
+    description: The composed branch, read to decide whether the composition is proven.
+    default: compose
+  base:
+    description: The branch to land onto.
+    default: main
+  token:
+    description: >-
+      Token that can push to base. GITHUB_TOKEN works when base's protection
+      lets the Actions identity push and no included PR changes
+      .github/workflows; otherwise use a PAT or App token with `workflows`.
+      Pass the same one to actions/checkout.
+    default: ${{ github.token }}
+  include-forks:
+    default: "false"
+  generated-paths:
+    description: Same as for the compose action; landing composes the same way.
+    default: ""
+  merge-drivers:
+    default: ""
+  checks:
+    description: >-
+      As for the compose action, default `require-passed`. A head that is not
+      green excludes its PR from the landing; nothing older is landed instead.
+    default: require-passed
+  ignored-checks:
+    default: ""
+  require-proven:
+    description: >-
+      Land only what the composed branch currently holds: same base commit,
+      same PR heads. Off, the fresh composition lands whether or not it was
+      ever deployed.
+    default: "true"
+  require-approved:
+    description: Every landing PR must have an approving review and no request for changes.
+    default: "false"
+  dry-run:
+    description: Report what would land without pushing. The example workflow defaults its button to this.
+    default: "false"
+  git-user-name:
+    default: github-actions[bot]
+  git-user-email:
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+
+outputs:
+  landed:
+    description: "`true` when base was pushed."
+  sha:
+    description: The landing commit (also in a dry run, where it is built but not pushed).
+  included:
+    description: Comma-separated PR numbers that landed, or would land.
+  reason:
+    description: "`landed`, `dry run`, `nothing to land`, or why the gate refused."
+  result:
+    description: The whole result as one line of JSON.
+
+runs:
+  using: node24
+  main: dist/github/index.js

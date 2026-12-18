@@ -1,0 +1,41 @@
+name: Land staging
+
+# The button: Actions → Land staging → Run workflow. Dry run by default, so
+# the first press only reports what would land. Untick it to land for real.
+#
+# Lands only what `staging` currently holds (same base commit, same PR
+# heads), so what reaches main is what was running on staging.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Report what would land without pushing
+        type: boolean
+        default: true
+
+# Shares the compose workflow's group so a recompose cannot run underneath.
+concurrency:
+  group: compose-staging
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  land:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: Q42/compose-next/land@v1
+        with:
+          labels: staging
+          branch: staging
+          base: main
+          checks: require-passed
+          ignored-checks: Included on staging
+          require-proven: true
+          dry-run: ${{ inputs.dry_run }}

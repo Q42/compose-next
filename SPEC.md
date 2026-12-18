@@ -74,6 +74,17 @@ re-root). Each rule names the test that pins it in `test/`.
 | F4 | Network calls retry. | `retry` in `src/core/git.ts` |
 | F5 | The token never appears in output. | `a failed push is fatal and never logs the token`; GitHub pushes with checkout's credential helper |
 
+## Landing
+
+| # | Rule | Test |
+| - | ---- | ---- |
+| L1 | Landing composes fresh from base (dry, nothing pushed, nothing restored from base) and pushes one commit onto base with parents `base tip + every included head` and the composed tree. | `lands one commit with base and every pr head as parents`, `lands pr workflow changes` |
+| L2 | `require-proven` (default): the composed branch tip's `base:` line and `Composed:` trailers must match the fresh composition exactly (base SHA, PR set, PR SHAs); a missing branch refuses. | `refuses when base moved…`, `refuses when a pr head differs…`, `refuses when a labelled pr would land…`, `refuses when the composed branch does not exist` |
+| L3 | `require-approved`: every included PR approved; the refusal names the unapproved ones. | `require-approved refuses unapproved prs and names them` |
+| L4 | `checks` applies as for composing but a not-green head excludes the PR; nothing stale is landed. | `a not-green head excludes its pr rather than landing an older commit` |
+| L5 | `dry-run` builds the commit and pushes nothing. An empty composition is "nothing to land", not a failure. | `dry run builds the commit but pushes nothing`, `nothing to land is not a failure` |
+| L6 | The push leases on the base tip the composition used. | `pushBranch` lease |
+
 ## Result
 
 Both flows write the same JSON (`compose-result.json`):

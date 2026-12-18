@@ -1,5 +1,7 @@
 # compose-next
 
+<p align="center"><img src="docs/compose.svg" alt="Open PRs labelled staging are composed onto main into one staging branch, which your deploy ships; an unlabelled PR is left out and a conflicting one gets the staging-conflict label" width="900"></p>
+
 Recompute one branch as your base branch plus every open pull request with a
 label. One shared environment (staging, dev, preview) runs several PRs at
 once without them overwriting each other.

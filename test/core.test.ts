@@ -1,4 +1,4 @@
-// The shared behaviour (SPEC.md C*, K*, H*, F*), run against the GitHub
+// The shared behaviour (docs/spec.md C*, K*, H*, F*), run against the GitHub
 // policy (prefix #, workflows restored). The GitLab suite covers the forge
 // differences.
 import { chmod, mkdir, writeFile } from 'node:fs/promises';

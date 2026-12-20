@@ -1,4 +1,4 @@
-// Landing (SPEC.md L*): the octopus commit, the proven gate, approvals,
+// Landing (docs/spec.md L*): the octopus commit, the proven gate, approvals,
 // dry run, and that a not-green head excludes its PR instead of landing an
 // older commit.
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';

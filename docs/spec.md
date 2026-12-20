@@ -115,3 +115,117 @@ previously composed commit standing in for a newer, not-yet-green head.
 | Check signal | check runs + commit statuses for the head SHA; `ignored-checks` | head pipeline status for the head SHA; waits for the reconcile requester |
 | Fork detection | `isCrossRepository` | `source_project_id != CI_PROJECT_ID` |
 | Push auth | checkout's credential helper | `COMPOSE_PUSH_URL` with the token; output scrubbed |
+
+## Design rules
+
+Distilled from three in-house implementations (bash on GitHub Actions for a
+Kubernetes staging cluster, a smaller one for a preview environment, Go on
+GitLab for a monorepo). Each learned something the others had not.
+
+**Derived and disposable.** Every run rebuilds the branch from base. There is
+no unlabel, close or merge handling: the listing just stops returning the PR.
+Never push to the branch by hand.
+
+**Composing never blocks deploying.** A PR that does not merge is a normal
+outcome. An empty queue is a mirror of base, which deploys fine. A failed
+listing composes as a mirror; the next run retries. Reporting runs after the
+push and is best-effort. The only fatal outcome is being unable to push: a
+stale branch would silently deploy content nobody asked for. If composing
+itself crashes, the action pushes a mirror of base (`mirrored: true`). An
+environment tracking base is wrong; one stuck on an old composition is worse,
+because nothing looks broken.
+
+**Push on tree change, not queue change.** Same labels, same base, same
+tree, no push. This makes it cheap to run on every event plus a daily
+backstop.
+
+**Append, don't rewrite.** Each run adds one commit on the previous tip, so
+every push is a fast-forward. `git log <branch>` is the audit trail of what
+was deployed when. GitHub's `paths:` filters on the branch see the exact
+delta between compositions, including a PR dropping out, which appears as a
+change back to base so its services redeploy. `--force-with-lease` on the
+tip the run read makes a concurrent run fail loudly instead of discarding
+the other's result.
+
+**…except when `GITHUB_TOKEN` would refuse.** It cannot push a commit that
+changes `.github/workflows` relative to its parent. The composed tree always
+carries base's workflows, so that diff is non-empty only when base's
+workflows changed since the last composition. The action detects this and
+re-roots on base for that run. A PAT or App token with `workflows`
+permission never re-roots.
+
+**Real merges, one parentless commit.** `--no-ff` merges in the worktree
+mean a PR stacked on another queued PR merges as just the difference between
+them. (The squash-based implementation hit this first: a squash records no
+parent, so a stacked PR re-applied its parent's changes and conflicted with
+itself. It fixed that with `git merge-recursive` and explicit bases. Real
+merges need no special case.) Only the tree is published; PR commits never
+become ancestors of anything.
+
+**Workflows come from base.** A labelled PR changes what the composed branch
+builds, never what the workflows building it do. Conflicts in workflow files
+never skip a PR; base's copy wins regardless.
+
+**Conflicts are attributed.** The comment names each conflicting path and
+whether it clashes with base or a specific queued PR. The advice differs:
+rebase clears a conflict with base; a conflict with #12 needs #12 resolved
+or landed first.
+
+**Notify once per head SHA.** The comment carries a marker with the PR's head
+SHA. Same conflict on the same commit: silence. New commit, still
+conflicting: new comment. The marker excludes base's SHA on purpose, or every
+push to base would re-notify. Label and comment are checked and retried
+independently; an earlier version commented after labelling, and a failed
+comment then looked "already notified" forever.
+
+**Only green, with memory.** `checks: require-passed` composes a PR only
+when its head's checks passed. On its own that rule would undeploy a PR on
+every push and redeploy it minutes later, which is why the first
+implementations only held `failed`. The fix is memory: the composed commit's
+message records which commit each PR was composed at (`Composed: #12 <sha>`
+trailers), and a PR whose newest commit is not green yet stays at that
+commit. In the message, not the tree, so an empty queue is still
+byte-identical to base and nothing extra ever lands anywhere. Held PRs get no
+label and no comment: the check is already on the PR. Two individually green
+PRs that break each other are a semantic conflict this cannot catch; the
+composed build fails and `git log` names the suspects. On GitLab the composer
+also waits briefly for the MR that requested the reconcile, whose pipeline is
+necessarily still running when the request arrives.
+
+**Generated files are not conflicts.** A checked-in generated file is a
+function of every merged PR's sources; a merge can only pick one side, so
+there is nothing for a human to decide. `generated-paths` resolves such
+conflicts to base's copy. The constraint: whatever builds the composed
+branch must regenerate those files, or the branch serves base's copy while
+claiming the PR is included. Lockfiles usually do not qualify. Better still,
+stop committing the file.
+
+**Merge drivers are pluggable.** `merge-drivers` maps gitattributes patterns
+to drivers:
+
+```yaml
+merge-drivers: |
+  go.sum            sorted-union
+  pnpm-lock.yaml    lockfile-pnpm
+  CHANGELOG.md      custom:scripts/merge-changelog.sh
+```
+
+`union` and `sorted-union` are real git merge drivers. `base`,
+`lockfile-npm`, `lockfile-pnpm`, `lockfile-yarn` and `custom:<path>` are
+resolvers that run after the merge stopped with conflicts, on the worktree,
+where everything else is already merged. That distinction matters: git
+invokes merge drivers on temp files before updating the worktree, so a
+lockfile tool run as a driver would regenerate against the old
+`package.json`. The lockfile resolvers use the package manager's own
+conflict resolution (`npm install --package-lock-only`, `pnpm install
+--lockfile-only`, `yarn install`) and need the tool and registry access in
+the compose job. A custom resolver gets the conflicted path as its argument
+and must leave it resolved; it is read from base's tree before any PR
+merges. Rules go into `info/attributes`, not the tree, so a PR cannot add
+one. A failing resolver skips the PR like any other conflict.
+
+**Forks are out by default.** Whatever deploys the branch runs that code
+with your credentials. `include-forks: true` opts in.
+
+**Network calls retry.** A blip on fetch, list or push used to fail the whole
+compose and, through `needs:`, the deploy.

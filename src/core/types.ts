@@ -1,4 +1,4 @@
-// The result both flows produce (SPEC.md § Result), and what a forge has to
+// The result both flows produce (docs/spec.md § Result), and what a forge has to
 // answer for the core to compose.
 
 export type ChecksMode = 'ignore' | 'hold-failed' | 'require-passed';

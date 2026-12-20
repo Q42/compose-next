@@ -1,6 +1,6 @@
 // Recompute `branch` as origin/`base` plus every open PR carrying one of the
 // labels, merged in ascending number, and push the result when — and only
-// when — its tree changed. SPEC.md is the contract; both flows call this with
+// when — its tree changed. docs/spec.md is the contract; both flows call this with
 // their own forge functions and policy.
 //
 // The branch is derived and disposable. COMPOSING ALWAYS SUCCEEDS: everything
